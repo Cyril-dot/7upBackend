@@ -102,65 +102,12 @@ public class SiteOwnerGatewayController {
                 "Platform default gateways set. Branches without their own setting now use them."));
     }
 
-    /** Masked status of the platform (general) AlphaPay key. */
     @GetMapping("/platform-keys")
     public ResponseEntity<ApiResponse<Map<String, Object>>> platformKeys() {
         var out = new LinkedHashMap<String, Object>();
-        out.put("alphaPayKeys", gatewayService.platformAlphaPayKeyStatus());
         out.put("cediLinkKeys", gatewayService.platformCediLinkKeyStatus());
         out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
-        out.put("zentraPayKeys", gatewayService.platformZentraPayKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
-    }
-
-    /**
-     * Site-owner write of the PLATFORM (general) AlphaPay secret key.
-     * Body: {"secretKey": "sk_live_..."} to set, or {"clear": true} to
-     * remove it and go back to the env key. This is the key used when a
-     * branch has NOT set its own — it is the general key for the whole
-     * platform, set from the app with no server access needed.
-     */
-    @PutMapping("/platform-keys/alphapay")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformAlphaPayKey(
-            @AuthenticationPrincipal User owner,
-            @RequestBody Map<String, Object> req) {
-        boolean clear = Boolean.TRUE.equals(req.get("clear"));
-        String secretKey = req.get("secretKey") == null ? null : String.valueOf(req.get("secretKey"));
-        return ResponseEntity.ok(ApiResponse.ok(
-                gatewayService.setPlatformAlphaPayKey(owner, secretKey, clear),
-                clear ? "Platform AlphaPay key removed — deposits now use the env key."
-                        : "Platform AlphaPay key saved."));
-    }
-
-    /**
-     * Site-owner write of the PLATFORM (general) ZentraPay secret key +
-     * webhook secret. Body: {"secretKey": "sk_live_...", "webhookSecret":
-     * "..."} to set, or {"clear": true} to remove them and go back to the
-     * env keys. These are the keys used when a branch has NOT set its own
-     * — the general keys for the whole platform, set from the app with no
-     * server access needed.
-     */
-    @PutMapping("/platform-keys/zentrapay")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformZentraPayKey(
-            @AuthenticationPrincipal User owner,
-            @RequestBody Map<String, Object> req) {
-        boolean clear = Boolean.TRUE.equals(req.get("clear"));
-        String secretKey = req.get("secretKey") == null ? null : String.valueOf(req.get("secretKey"));
-        String webhookSecret = req.get("webhookSecret") == null ? null : String.valueOf(req.get("webhookSecret"));
-        return ResponseEntity.ok(ApiResponse.ok(
-                gatewayService.setPlatformZentraPayKey(owner, secretKey, webhookSecret, clear),
-                clear ? "Platform ZentraPay keys removed — deposits now use the env keys."
-                        : "Platform ZentraPay keys saved."));
-    }
-
-    /**
-     * Decrypted platform ZentraPay keys for the eye toggle in the owner
-     * panel. Site-owner only, audit-logged in the service.
-     */
-    @GetMapping("/platform-keys/zentrapay/reveal")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformZentraPayKeys(
-            @AuthenticationPrincipal User owner) {
-        return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformZentraPayKeys(owner)));
     }
 
     /**

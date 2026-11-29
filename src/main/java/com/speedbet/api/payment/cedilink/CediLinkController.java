@@ -92,7 +92,7 @@ import java.util.regex.Pattern;
  * server API — no browser-scoped widget session — so the secret key
  * never leaves this backend. Do not move the intent call to the browser.
  *
- * Security model (mirrors ZentraPay):
+ * Security model:
  *  - Webhook identity = HMAC-SHA256 over "t.<raw body>", keyed with the
  *    webhook secret (header X-CediLink-Signature: t=<unix>,v1=<hex>).
  *    The secret is resolved per payment from the reference: branch key,
@@ -118,7 +118,7 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class CediLinkController {
 
-    // DEP_<32 hex userId without dashes>_<12 hex random> (same as ZentraPay)
+    // DEP_<32 hex userId without dashes>_<12 hex random>
     private static final Pattern REF_PATTERN = Pattern.compile("^DEP_([0-9a-f]{32})_[0-9a-f]{12}$");
 
     private static final Set<String> MTN_GH_PREFIXES = Set.of("024", "025", "053", "054", "055", "059");
@@ -131,7 +131,7 @@ public class CediLinkController {
     // Init calls (create, /yebeck, /momo) get 30s each. CediLink's own API
     // answers in ~1s, but create runs a Yebeck account check and /yebeck
     // + /momo talk to Yebeck, and a slow Yebeck lookup blows past 15s —
-    // the 15s timeout copied from the ZentraPay pattern was too short
+    // the 15s timeout used previously was too short
     // for CediLink and killed real deposits ("did not answer in time").
     // 30s gives Yebeck room; the calls are sequential and dependent, so
     // they cannot be parallelised.
@@ -157,8 +157,7 @@ public class CediLinkController {
     @Value("${app.platform.min-deposit-amount:1}")
     private BigDecimal minDeposit;
 
-    // Charge email for EVERY deposit (owner's order, 21 Nov 2026 for
-    // ZentraPay, same reason here): one known-good address for all
+    // Charge email for EVERY deposit (owner's order, 21 Nov 2026): one known-good address for all
     // intents, so a bad/blank player email can never get a charge
     // rejected.
     private static final String CHARGE_EMAIL = "kbaah299@gmail.com";
@@ -380,7 +379,7 @@ public class CediLinkController {
     }
 
     // ─── Background verifier ────────────────────────────────────────────────
-    // Same shape as ZentraPay's: once init returns PENDING the intent is
+    // Once init returns PENDING the intent is
     // registered here; every 0.5s the verifier asks CediLink itself and
     // credits on succeeded (same idempotent creditFromVerified the poll +
     // webhook use — a duplicate 409 is swallowed, so it can never
