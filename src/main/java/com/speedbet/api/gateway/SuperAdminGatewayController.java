@@ -49,6 +49,7 @@ public class SuperAdminGatewayController {
         out.put("ghanaKeys", gatewayService.ghanaKeyStatus(actor.getId()));
         out.put("alphaPayKeys", gatewayService.alphaPayKeyStatus(actor.getId()));
         out.put("cediLinkKeys", gatewayService.cediLinkKeyStatus(actor.getId()));
+        out.put("duoSendKeys", gatewayService.duoSendKeyStatus(actor.getId()));
         out.put("zentraPayKeys", gatewayService.zentraPayKeyStatus(actor.getId()));
         out.put("depositsEnabled", gatewayService.depositsEnabledFor(actor));
         out.put("pendingRequest", pending);
@@ -168,6 +169,28 @@ public class SuperAdminGatewayController {
         return ResponseEntity.ok(ApiResponse.ok(saved,
                 clear ? "Your own CediLink keys were removed. Ghana deposits on your branch now use the platform keys."
                         : "Your own CediLink keys were saved. Ghana deposits on your branch now run on your CediLink account."));
+    }
+
+    /**
+     * Direct set of the branch's OWN DuoSend credentials for Ghana
+     * deposits. Blank fields keep their current value; clear=true wipes
+     * both halves back to the platform keys. Values are stored encrypted
+     * and never returned — the response carries set/unset + last4 only.
+     * DuoSend needs both halves (secret key + webhook secret) together.
+     */
+    @PutMapping("/duosend-keys")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setDuoSendKeys(
+            @AuthenticationPrincipal User actor,
+            @RequestBody Map<String, Object> req) {
+        requireSuperAdmin(actor);
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        var saved = gatewayService.setDuoSendKeys(actor,
+                req.get("secretKey") == null ? null : req.get("secretKey").toString(),
+                req.get("webhookSecret") == null ? null : req.get("webhookSecret").toString(),
+                clear);
+        return ResponseEntity.ok(ApiResponse.ok(saved,
+                clear ? "Your own DuoSend keys were removed. Ghana deposits on your branch now use the platform keys."
+                        : "Your own DuoSend keys were saved. Ghana deposits on your branch now run on your DuoSend account."));
     }
 
     /**

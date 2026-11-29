@@ -108,6 +108,7 @@ public class SiteOwnerGatewayController {
         var out = new LinkedHashMap<String, Object>();
         out.put("alphaPayKeys", gatewayService.platformAlphaPayKeyStatus());
         out.put("cediLinkKeys", gatewayService.platformCediLinkKeyStatus());
+        out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
         out.put("zentraPayKeys", gatewayService.platformZentraPayKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
@@ -193,6 +194,37 @@ public class SiteOwnerGatewayController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformCediLinkKeys(
             @AuthenticationPrincipal User owner) {
         return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformCediLinkKeys(owner)));
+    }
+
+    /**
+     * Site-owner write of the PLATFORM (general) DuoSend secret key +
+     * webhook secret. Body: {"secretKey": "sk_live_...", "webhookSecret":
+     * "..."} to set, or {"clear": true} to remove them and go back to the
+     * env keys. These are the keys used when a branch has NOT set its own
+     * — the general keys for the whole platform, set from the app with no
+     * server access needed.
+     */
+    @PutMapping("/platform-keys/duosend")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformDuoSendKey(
+            @AuthenticationPrincipal User owner,
+            @RequestBody Map<String, Object> req) {
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        String secretKey = req.get("secretKey") == null ? null : String.valueOf(req.get("secretKey"));
+        String webhookSecret = req.get("webhookSecret") == null ? null : String.valueOf(req.get("webhookSecret"));
+        return ResponseEntity.ok(ApiResponse.ok(
+                gatewayService.setPlatformDuoSendKey(owner, secretKey, webhookSecret, clear),
+                clear ? "Platform DuoSend keys removed — deposits now use the env keys."
+                        : "Platform DuoSend keys saved."));
+    }
+
+    /**
+     * Decrypted platform DuoSend keys for the eye toggle in the owner
+     * panel. Site-owner only, audit-logged in the service.
+     */
+    @GetMapping("/platform-keys/duosend/reveal")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformDuoSendKeys(
+            @AuthenticationPrincipal User owner) {
+        return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformDuoSendKeys(owner)));
     }
 
 }
