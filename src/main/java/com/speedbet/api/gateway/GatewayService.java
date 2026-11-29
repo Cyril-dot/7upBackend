@@ -47,7 +47,7 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class GatewayService {
 
-    public static final String DEFAULT_GH = "CEDILINK"; // v215: CediLink is the default + fallback Ghana gateway
+    public static final String DEFAULT_GH = "AKWAPAY"; // v223: AkwaPay (ShinobiPay) is the default + fallback Ghana gateway — the default for non-referred users
     public static final String DEFAULT_NG = "GMP";
 
     public static final BigDecimal DEFAULT_NG_DEPOSIT = new BigDecimal("10000");
@@ -217,7 +217,7 @@ public class GatewayService {
 
     /**
      * The platform default Ghana gateway, as set by the site owner in the
-     * app — falls back to DEFAULT_GH (CEDILINK) when unset or invalid.
+     * app — falls back to DEFAULT_GH (AKWAPAY) when unset or invalid.
      * This is the gateway a branch falls back to when it has no explicit
      * setting, and the fallback for a stored gateway that is no longer
      * allowed.
