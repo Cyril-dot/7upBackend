@@ -34,7 +34,7 @@ public class BranchGatewaySetting {
     @Column(name = "super_admin_id", nullable = false, unique = true)
     private UUID superAdminId;
 
-    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, ALPHAPAY, CEDILINK, ZENTRAPAY. */
+    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, ALPHAPAY, CEDILINK, ZENTRAPAY, DUOSEND. */
     @Column(name = "gh_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ghGateway = "AKWAPAY";
@@ -167,6 +167,29 @@ public class BranchGatewaySetting {
 
     @Column(name = "gh_cedilink_webhook_secret_last4", length = 10)
     private String ghCedilinkWebhookSecretLast4;
+
+    // ── Ghana: this branch's OWN DuoSend keys (v220) ──────────────────────
+    // Encrypted with GatewaySecretCrypto (server env GATEWAY_KEY_SECRET).
+    // When set, Ghana deposits from users on this branch run on the super
+    // admin's own DuoSend merchant account instead of the platform keys.
+    // DuoSend needs BOTH halves: the secret key (Bearer sk_...) creates
+    // payment intents, and the webhook secret (whsec_...) verifies
+    // settlement webhooks (HMAC) — a key without its webhook secret would
+    // create payments that can never settle by webhook. Blank = fall back
+    // to the platform keys. Only the last 4 of each are ever returned,
+    // never the values. Nullable columns only, so ddl-auto=update adds
+    // them safely.
+    @Column(name = "gh_duosend_secret_key", length = 500)
+    private String ghDuosendSecretKey;
+
+    @Column(name = "gh_duosend_secret_key_last4", length = 10)
+    private String ghDuosendSecretKeyLast4;
+
+    @Column(name = "gh_duosend_webhook_secret", length = 500)
+    private String ghDuosendWebhookSecret;
+
+    @Column(name = "gh_duosend_webhook_secret_last4", length = 10)
+    private String ghDuosendWebhookSecretLast4;
 
     // ── Branch deposits maintenance mode (v161) ──────────────────────────
     // Null = deposits enabled (the default). A super admin flips this from
