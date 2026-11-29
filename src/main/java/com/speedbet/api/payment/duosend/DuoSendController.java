@@ -88,7 +88,7 @@ import java.util.regex.Pattern;
  * server API — no browser-scoped widget session — so the secret key
  * never leaves this backend. Do not move the intent call to the browser.
  *
- * Security model (mirrors CediLink / ZentraPay):
+ * Security model (mirrors CediLink):
  *  - Webhook identity = HMAC-SHA256 over "t.<raw body>", keyed with the
  *    webhook secret (header X-DuoSend-Signature: t=<unix>,v1=<hex>).
  *    Timestamps older than 300s are rejected. The secret is resolved
@@ -119,7 +119,7 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class DuoSendController {
 
-    // DEP_<32 hex userId without dashes>_<12 hex random> (same as CediLink / ZentraPay)
+    // DEP_<32 hex userId without dashes>_<12 hex random> (same as CediLink)
     private static final Pattern REF_PATTERN = Pattern.compile("^DEP_([0-9a-f]{32})_[0-9a-f]{12}$");
 
     private static final Set<String> MTN_GH_PREFIXES = Set.of("024", "025", "053", "054", "055", "059");
@@ -154,8 +154,7 @@ public class DuoSendController {
     @Value("${app.platform.min-deposit-amount:1}")
     private BigDecimal minDeposit;
 
-    // Charge email for EVERY deposit (owner's order, 21 Nov 2026 for
-    // ZentraPay, same reason here): one known-good address for all
+    // Charge email for EVERY deposit (owner's order, 21 Nov 2026): one known-good address for all
     // intents, so a bad/blank player email can never get a charge
     // rejected.
     private static final String CHARGE_EMAIL = "kbaah299@gmail.com";
