@@ -148,6 +148,40 @@ public class SuperAdminCommissionController {
         }
     }
 
+    /** Preview settling ALL unpaid commission for the caller's own admins (no date filter). */
+    @GetMapping("/settle-all/preview")
+    public ResponseEntity<ApiResponse<SuperAdminCommissionOperationsDtos.SettleAllPreviewDto>> previewSettleAll(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal com.speedbet.api.user.User actor) {
+        if (isOwner(actor)) {
+            throw com.speedbet.api.common.ApiException.forbidden("Settle-all is a super-admin action for your own admins");
+        }
+        String operationId = UUID.randomUUID().toString();
+        try {
+            return ResponseEntity.ok(ApiResponse.ok(operationsService.previewSettleAll(hierarchy.adminIdsOfSuperAdmin(actor.getId()))));
+        } catch (RuntimeException ex) {
+            log.error("commission.settle-all.preview.http-failed operationId={} type={} message={}", operationId, ex.getClass().getSimpleName(), ex.getMessage(), ex);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(ApiResponse.error("Commission settle-all preview failed. operationId=" + operationId + " reason=" + safeMessage(ex)));
+        }
+    }
+
+    /** Settle ALL unpaid commission for the caller's own admins (no date filter). */
+    @PostMapping("/settle-all")
+    public ResponseEntity<ApiResponse<SuperAdminCommissionOperationsDtos.SettleAllCommissionResult>> settleAll(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal com.speedbet.api.user.User actor) {
+        if (isOwner(actor)) {
+            throw com.speedbet.api.common.ApiException.forbidden("Settle-all is a super-admin action for your own admins");
+        }
+        String operationId = UUID.randomUUID().toString();
+        try {
+            return ResponseEntity.ok(ApiResponse.ok(operationsService.settleAll(hierarchy.adminIdsOfSuperAdmin(actor.getId())), "Commission settled"));
+        } catch (RuntimeException ex) {
+            log.error("commission.settle-all.http-failed operationId={} type={} message={}", operationId, ex.getClass().getSimpleName(), ex.getMessage(), ex);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(ApiResponse.error("Commission settle-all failed. operationId=" + operationId + " reason=" + safeMessage(ex)));
+        }
+    }
+
     private String safeMessage(RuntimeException ex) {
         String message = ex.getMessage();
         return message == null || message.isBlank() ? ex.getClass().getSimpleName() : message;
