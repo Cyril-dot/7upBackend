@@ -35,8 +35,15 @@ public interface CommissionLedgerEntryRepository extends JpaRepository<Commissio
     @Query("select c from CommissionLedgerEntry c where c.adminId = :adminId and c.paidAt is null order by c.createdAt asc")
     List<CommissionLedgerEntry> findUnpaidByAdminId(@Param("adminId") UUID adminId);
 
+    /**
+     * All UNPAID ledger entries since a given instant, oldest first.
+     * v225: the SA commission analytics report shows what is OWED, so
+     * settled entries (paidAt set) must not appear — otherwise a settle-all
+     * leaves the old amounts on the page. Only used by
+     * SuperAdminCommissionService.load() (the analytics report).
+     */
     @Query("select c from CommissionLedgerEntry c " +
-            "where c.createdAt >= :since " +
+            "where c.createdAt >= :since and c.paidAt is null " +
             "order by c.createdAt asc")
     List<CommissionLedgerEntry> findAllSince(@Param("since") Instant since);
 }
