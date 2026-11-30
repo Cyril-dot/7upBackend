@@ -364,6 +364,135 @@ public class SuperAdminCommissionOperationsService {
         return new SuperAdminCommissionOperationsDtos.ClearCommissionResult(ids.size(), total, ids, clearedAt);
     }
 
+    /**
+     * Preview of {@link #settleAll(Set)}: for each admin id, the payable is
+     * min(balance, sum of ALL unpaid ledger entries) — the same computation
+     * settleAll performs, so the preview totals match what settleAll will
+     * actually pay. Admins with no unpaid entries, no balance row, or a
+     * zero balance / zero payable are skipped and contribute nothing to the
+     * counts or totals. Payables are grouped by BALANCE currency; currencies
+     * are never combined.
+     */
+    @Transactional(readOnly = true)
+    public SuperAdminCommissionOperationsDtos.SettleAllPreviewDto previewSettleAll(Set<UUID> adminIds) {
+        long adminsWithUnpaid = 0;
+        long entriesUnpaid = 0;
+        Map<String, BigDecimal> totalsByCurrency = new LinkedHashMap<>();
+        if (adminIds != null) {
+            for (UUID adminId : adminIds) {
+                List<CommissionLedgerEntry> entries = ledgerRepo.findUnpaidByAdminId(adminId);
+                if (entries.isEmpty()) continue;
+                BigDecimal amount = sum(entries);
+                if (amount.compareTo(BigDecimal.ZERO) <= 0) continue;
+                AffiliateCommissionBalance balance = balanceRepo.findByUserId(adminId).orElse(null);
+                BigDecimal available = balance == null || balance.getBalance() == null
+                        ? BigDecimal.ZERO : balance.getBalance();
+                if (available.compareTo(BigDecimal.ZERO) <= 0) continue;
+                BigDecimal payable = available.min(amount);
+                if (payable.compareTo(BigDecimal.ZERO) <= 0) continue;
+                adminsWithUnpaid++;
+                entriesUnpaid += entries.size();
+                totalsByCurrency.merge(balance.getCurrency(), payable, BigDecimal::add);
+            }
+        }
+        return new SuperAdminCommissionOperationsDtos.SettleAllPreviewDto(adminsWithUnpaid, entriesUnpaid, totalsByCurrency);
+    }
+
+    /**
+     * Settle ALL unpaid commission for each admin in {@code adminIds}, with
+     * no date filter: every unpaid ledger entry for an admin is marked paid
+     * in one payout per admin, capped at the admin's balance — the same
+     * settle as {@link #settleOne(User, LocalDate, String)} except over all
+     * dates. The settlement date (reference + metadata) is today (UTC).
+     * Admins with nothing unpaid or a zero balance are skipped, never
+     * thrown — mirroring {@link #clearAll(LocalDate)}. If no admin has
+     * anything unpaid, returns an empty result instead of throwing.
+     */
+    @Transactional
+    public SuperAdminCommissionOperationsDtos.SettleAllCommissionResult settleAll(Set<UUID> adminIds) {
+        LocalDate settleDate = LocalDate.now(REPORT_ZONE);
+        Instant settledAt = Instant.now();
+        String operationId = UUID.randomUUID().toString();
+        log.info("commission.settle-all.start operationId={} date={} admins={}", operationId, settleDate,
+                adminIds == null ? 0 : adminIds.size());
+        List<SuperAdminCommissionOperationsDtos.CommissionPayoutDto> payouts = new ArrayList<>();
+        Map<String, BigDecimal> totalsByCurrency = new LinkedHashMap<>();
+        long entriesSettled = 0;
+        if (adminIds != null) {
+            List<User> admins = adminIds.stream()
+                    .map(id -> userRepo.findById(id).filter(u -> u.getRole() == UserRole.ADMIN).orElse(null))
+                    .filter(Objects::nonNull)
+                    .sorted(Comparator.comparing(User::getEmail, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)))
+                    .toList();
+            for (User admin : admins) {
+                List<CommissionLedgerEntry> unpaid = ledgerRepo.findUnpaidByAdminId(admin.getId());
+                BigDecimal amount = sum(unpaid);
+                BigDecimal available = balanceRepo.findByUserId(admin.getId())
+                        .map(b -> b.getBalance() == null ? BigDecimal.ZERO : b.getBalance())
+                        .orElse(BigDecimal.ZERO);
+                if (amount.compareTo(BigDecimal.ZERO) <= 0 || available.compareTo(BigDecimal.ZERO) <= 0) continue;
+                int entriesBefore = unpaid.size();
+                var payout = settleAllOne(admin, settleDate, operationId);
+                log.info("commission.settle-all.admin-success operationId={} adminId={} date={} amount={}",
+                        operationId, admin.getId(), settleDate, payout.amount());
+                payouts.add(payout);
+                entriesSettled += entriesBefore;
+                totalsByCurrency.merge(payout.currency(), payout.amount(), BigDecimal::add);
+            }
+        }
+        log.info("commission.settle-all.success operationId={} date={} admins={} entries={} payouts={}",
+                operationId, settleDate, payouts.size(), entriesSettled, payouts.size());
+        return new SuperAdminCommissionOperationsDtos.SettleAllCommissionResult(
+                payouts.size(), entriesSettled, totalsByCurrency, payouts, settledAt);
+    }
+
+    /**
+     * Mirrors {@link #settleOne(User, LocalDate, String)} line-for-line
+     * except it fetches ALL unpaid entries (no date window) and uses
+     * {@code settleDate} for the payout reference and commissionDate
+     * metadata. Throws if the admin has no unpaid commission or no balance
+     * row; callers pre-check and skip those admins instead.
+     */
+    private SuperAdminCommissionOperationsDtos.CommissionPayoutDto settleAllOne(User admin, LocalDate settleDate, String operationId) {
+        List<CommissionLedgerEntry> entries = ledgerRepo.findUnpaidByAdminId(admin.getId());
+        BigDecimal amount = sum(entries);
+        log.info("commission.settle-all.inspect operationId={} adminId={} date={} entries={} amount={}", operationId, admin.getId(), settleDate, entries.size(), amount);
+        if (amount.compareTo(BigDecimal.ZERO) <= 0)
+            throw new IllegalArgumentException("Admin has no unpaid commission");
+
+        AffiliateCommissionBalance balance = balanceRepo.findByUserIdForUpdate(admin.getId())
+                .orElseThrow(() -> new IllegalArgumentException("Commission balance not found for admin: " + admin.getId()));
+        log.info("commission.settle-all.balance operationId={} adminId={} balance={} selectedAmount={} walletPresent={}", operationId, admin.getId(), balance.getBalance(), amount, walletRepo.findByUserId(admin.getId()).isPresent());
+        BigDecimal payable = balance.getBalance().min(amount);
+        if (balance.getBalance().compareTo(amount) < 0) {
+            log.warn("commission.settle-all.balance-mismatch operationId={} adminId={} date={} ledgerAmount={} balance={} payable={}",
+                    operationId, admin.getId(), settleDate, amount, balance.getBalance(), payable);
+        }
+
+        Instant paidAt = Instant.now();
+        entries.forEach(entry -> entry.setPaidAt(paidAt));
+        ledgerRepo.saveAll(entries);
+        balance.setBalance(balance.getBalance().subtract(payable));
+        balance.setTotalPaidOutLifetime(balance.getTotalPaidOutLifetime().add(payable));
+        balance.setLastPayoutAt(paidAt);
+        balanceRepo.save(balance);
+
+        String reference = "MANUAL-COMM-PAYOUT-" + admin.getId().toString().substring(0, 8).toUpperCase(Locale.ROOT)
+                + "-" + settleDate + "-" + paidAt.toEpochMilli();
+        AffiliateWithdrawalRequest payout = withdrawalRepo.save(AffiliateWithdrawalRequest.builder()
+                .userId(admin.getId()).amount(payable).currency(balance.getCurrency())
+                .status(AffiliateWithdrawalStatus.PROCESSED).reference(reference)
+                .requestedAt(paidAt).processedAt(paidAt).build());
+        if (walletRepo.findByUserId(admin.getId()).isPresent()) {
+            walletService.recordExternalDebit(admin.getId(), payable, TxKind.AFFILIATE_COMMISSION_PAYOUT, reference,
+                    Map.of("type", "manual_affiliate_commission_payout", "paidBy", "SUPER_ADMIN",
+                            "commissionDate", settleDate.toString(), "withdrawalRequestId", payout.getId().toString()));
+        }
+        return new SuperAdminCommissionOperationsDtos.CommissionPayoutDto(
+                payout.getId(), admin.getId(), admin.getEmail(), payable, balance.getCurrency(), reference,
+                payout.getStatus().name(), payout.getProcessedAt());
+    }
+
     private SuperAdminCommissionOperationsDtos.CommissionPayoutDto settleOne(User admin, LocalDate reportDate, String operationId) {
         List<CommissionLedgerEntry> entries = unpaidEntries(admin.getId(), reportDate);
         BigDecimal amount = sum(entries);

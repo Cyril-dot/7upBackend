@@ -32,6 +32,9 @@ public interface CommissionLedgerEntryRepository extends JpaRepository<Commissio
             @Param("from") Instant from,
             @Param("to") Instant to);
 
+    @Query("select c from CommissionLedgerEntry c where c.adminId = :adminId and c.paidAt is null order by c.createdAt asc")
+    List<CommissionLedgerEntry> findUnpaidByAdminId(@Param("adminId") UUID adminId);
+
     @Query("select c from CommissionLedgerEntry c " +
             "where c.createdAt >= :since " +
             "order by c.createdAt asc")
