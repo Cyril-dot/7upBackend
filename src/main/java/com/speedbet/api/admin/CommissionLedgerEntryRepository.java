@@ -5,6 +5,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
@@ -22,6 +23,20 @@ public interface CommissionLedgerEntryRepository extends JpaRepository<Commissio
            "ORDER BY c.createdAt ASC")
     List<CommissionLedgerEntry> findByAdminIdSince(
             @Param("adminId") UUID adminId,
+            @Param("since") Instant since);
+
+    /**
+     * v229: bulk counterpart of {@link #findByAdminIdSince} — all ledger
+     * entries for a set of admins since a given instant, oldest first.
+     * Same filter and ordering as the per-admin version, with IN instead
+     * of =, so the commission /daily endpoint loads every admin's ledger
+     * in ONE query instead of one per admin.
+     */
+    @Query("SELECT c FROM CommissionLedgerEntry c " +
+           "WHERE c.adminId IN :adminIds AND c.createdAt >= :since " +
+           "ORDER BY c.createdAt ASC")
+    List<CommissionLedgerEntry> findByAdminIdsSince(
+            @Param("adminIds") Collection<UUID> adminIds,
             @Param("since") Instant since);
 
     @Query("select c from CommissionLedgerEntry c " +

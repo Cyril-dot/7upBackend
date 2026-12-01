@@ -9,6 +9,7 @@ import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -124,6 +125,30 @@ public interface TransactionRepository
           AND t.createdAt >= :since
         """)
     List<DepositRow> findDepositsByAdminSince(@Param("adminId") UUID adminId, @Param("since") Instant since);
+
+    /**
+     * v229: bulk counterpart of {@link #findDepositsByAdminSince} — the same
+     * 5-table join (Transaction, Wallet, User, Referral, ReferralLink) with
+     * {@code rl.adminId IN :adminIds} instead of {@code = :adminId}, and the
+     * adminId carried in the projection so the caller can group by admin in
+     * Java. Same {@code >= :since} bound (no {@code < :until}); the day-window
+     * filter stays in Java, exactly as the per-admin version. Lets the
+     * commission /daily endpoint load every admin's deposits in ONE query.
+     */
+    @Query("""
+        SELECT new com.speedbet.api.wallet.AdminScopedDepositRow(rl.adminId, t.createdAt, u.country, t.amount)
+        FROM Transaction t, Wallet w, com.speedbet.api.user.User u,
+             com.speedbet.api.referral.Referral r, com.speedbet.api.referral.ReferralLink rl
+        WHERE t.walletId = w.id
+          AND w.userId = u.id
+          AND r.userId = u.id
+          AND rl.id = r.linkId
+          AND rl.adminId IN :adminIds
+          AND t.kind = com.speedbet.api.wallet.TxKind.DEPOSIT
+          AND t.status = 'COMPLETED'
+          AND t.createdAt >= :since
+        """)
+    List<AdminScopedDepositRow> findDepositsByAdminsSince(@Param("adminIds") Collection<UUID> adminIds, @Param("since") Instant since);
 
     @Query("""
         SELECT new com.speedbet.api.wallet.AdminDepositRow(
