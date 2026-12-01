@@ -5,12 +5,20 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 public interface ReferralLinkRepository extends JpaRepository<ReferralLink, UUID> {
     List<ReferralLink> findByAdminId(UUID adminId);
+
+    /**
+     * v229: bulk counterpart of {@link #findByAdminId} — all links for a set
+     * of admins in ONE query, so the commission /daily endpoint stops
+     * running one referral-links query per admin.
+     */
+    List<ReferralLink> findByAdminIdIn(Collection<UUID> adminIds);
     Optional<ReferralLink> findByCode(String code);
     Optional<ReferralLink> findByCodeAndActiveTrue(String code);
 

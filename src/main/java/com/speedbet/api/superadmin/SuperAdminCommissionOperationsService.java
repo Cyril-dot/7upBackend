@@ -14,6 +14,7 @@ import com.speedbet.api.user.User;
 import com.speedbet.api.user.UserRepository;
 import com.speedbet.api.user.UserRole;
 import com.speedbet.api.wallet.AdminDepositRow;
+import com.speedbet.api.wallet.AdminScopedDepositRow;
 import com.speedbet.api.wallet.DepositRow;
 import com.speedbet.api.wallet.TransactionRepository;
 import com.speedbet.api.wallet.TxKind;
@@ -107,14 +108,33 @@ public class SuperAdminCommissionOperationsService {
                 .collect(Collectors.toMap(AffiliateCommissionBalance::getUserId, b -> b, (a, b) -> a));
 
         List<SuperAdminCommissionOperationsDtos.DailyAdminCommissionDto> result = new ArrayList<>();
+        if (admins.isEmpty()) return result;
+
+        // -- v229: bulk loads -------------------------------------------------
+        // One query per data source for the WHOLE admin set, grouped by
+        // adminId in memory. The per-admin loop below does NO queries — the
+        // v228 version ran 3 queries per admin (~201 for a 67-admin branch).
+        // Each bulk query mirrors its per-admin counterpart exactly (same
+        // joins, same filters, same ordering), so the grouped rows are the
+        // same rows v228 saw; the loop applies the same filters and the same
+        // per-currency / earned maths, so the emitted rows are identical.
+        List<UUID> adminIds = admins.stream().map(User::getId).toList();
+        Map<UUID, List<ReferralLink>> linksByAdmin = referralLinkRepo.findByAdminIdIn(adminIds).stream()
+                .collect(Collectors.groupingBy(ReferralLink::getAdminId, LinkedHashMap::new, Collectors.toList()));
+        Map<UUID, List<AdminScopedDepositRow>> depositsByAdmin = transactionRepo.findDepositsByAdminsSince(adminIds, from).stream()
+                .collect(Collectors.groupingBy(AdminScopedDepositRow::adminId, LinkedHashMap::new, Collectors.toList()));
+        Map<UUID, List<CommissionLedgerEntry>> ledgerByAdmin = ledgerRepo.findByAdminIdsSince(adminIds, from).stream()
+                .collect(Collectors.groupingBy(CommissionLedgerEntry::getAdminId, LinkedHashMap::new, Collectors.toList()));
+
         for (User admin : admins) {
-            List<ReferralLink> links = referralLinkRepo.findByAdminId(admin.getId());
+            List<ReferralLink> links = linksByAdmin.getOrDefault(admin.getId(), List.of());
             BigDecimal rate = links.stream().map(ReferralLink::getCommissionPercent)
                     .filter(Objects::nonNull).findFirst().orElse(BigDecimal.ZERO);
-            List<DepositRow> deposits = transactionRepo.findDepositsByAdminSince(admin.getId(), from).stream()
+            List<DepositRow> deposits = depositsByAdmin.getOrDefault(admin.getId(), List.of()).stream()
                     .filter(d -> d.createdAt() != null && !d.createdAt().isBefore(from) && d.createdAt().isBefore(to))
+                    .map(d -> new DepositRow(d.createdAt(), d.country(), d.amount()))
                     .toList();
-            List<CommissionLedgerEntry> ledger = ledgerRepo.findByAdminIdSince(admin.getId(), from).stream()
+            List<CommissionLedgerEntry> ledger = ledgerByAdmin.getOrDefault(admin.getId(), List.of()).stream()
                     .filter(e -> e.getCreatedAt() != null && !e.getCreatedAt().isBefore(from)
                             && e.getCreatedAt().isBefore(to) && e.getPaidAt() == null)
                     .toList();
