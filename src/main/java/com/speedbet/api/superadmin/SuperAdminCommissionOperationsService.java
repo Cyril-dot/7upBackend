@@ -66,22 +66,40 @@ public class SuperAdminCommissionOperationsService {
 
     @Transactional(readOnly = true)
     public List<SuperAdminCommissionOperationsDtos.DailyAdminCommissionDto> daily(LocalDate date, UUID adminId) {
+        return daily(date, adminId, null);
+    }
+
+    /**
+     * v228: {@code allowedAdminIds} scopes the computation BEFORE any
+     * per-admin query runs. Null means all admins (site owner / legacy
+     * callers); a non-null set means only those admins are loaded and
+     * queried — the per-admin referral/deposit/ledger queries never run
+     * for admins outside the caller's subtree. Response shape unchanged.
+     */
+    @Transactional(readOnly = true)
+    public List<SuperAdminCommissionOperationsDtos.DailyAdminCommissionDto> daily(LocalDate date, UUID adminId,
+            Set<UUID> allowedAdminIds) {
         try {
-            return dailyInternal(date, adminId);
+            return dailyInternal(date, adminId, allowedAdminIds);
         } catch (RuntimeException ex) {
-            log.error("commission.daily.failed date={} adminId={} type={} message={}", date, adminId,
+            log.error("commission.daily.failed date={} adminId={} allowed={} type={} message={}", date, adminId,
+                    allowedAdminIds == null ? "all" : allowedAdminIds.size(),
                     ex.getClass().getSimpleName(), ex.getMessage(), ex);
             throw ex;
         }
     }
 
-    private List<SuperAdminCommissionOperationsDtos.DailyAdminCommissionDto> dailyInternal(LocalDate date, UUID adminId) {
+    private List<SuperAdminCommissionOperationsDtos.DailyAdminCommissionDto> dailyInternal(LocalDate date, UUID adminId,
+            Set<UUID> allowedAdminIds) {
         LocalDate reportDate = date == null ? LocalDate.now(REPORT_ZONE) : date;
         Instant from = reportDate.atStartOfDay(REPORT_ZONE).toInstant();
         Instant to = reportDate.plusDays(1).atStartOfDay(REPORT_ZONE).toInstant();
 
         List<User> admins = adminId == null
-                ? userRepo.findAllByRole(UserRole.ADMIN)
+                ? (allowedAdminIds == null
+                        ? userRepo.findAllByRole(UserRole.ADMIN)
+                        : userRepo.findAllById(allowedAdminIds).stream()
+                            .filter(u -> u.getRole() == UserRole.ADMIN).toList())
                 : List.of(userRepo.findById(adminId)
                     .filter(u -> u.getRole() == UserRole.ADMIN)
                     .orElseThrow(() -> new IllegalArgumentException("Admin not found: " + adminId)));

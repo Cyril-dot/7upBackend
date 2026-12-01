@@ -12,6 +12,7 @@ import java.time.LocalDate;
 import java.math.BigDecimal;
 import java.util.UUID;
 import java.util.List;
+import java.util.Set;
 import org.springframework.format.annotation.DateTimeFormat;
 
 /**
@@ -55,11 +56,14 @@ public class SuperAdminCommissionController {
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
             @RequestParam(required = false) UUID adminId) {
         if (adminId != null) requireAdminOf(actor, adminId);
-        var rows = operationsService.daily(date, adminId);
-        if (!isOwner(actor) && adminId == null) {
-            var ownAdmins = hierarchy.adminIdsOfSuperAdmin(actor.getId());
-            rows = rows.stream().filter(r -> ownAdmins.contains(r.adminId())).toList();
-        }
+        // v228: scope BEFORE the service runs. The old code computed the
+        // daily rows for every platform admin (3 queries each) and only
+        // filtered to this SA's subtree afterwards — an N+1 storm that
+        // hung the "Clear commission owed" card. The site owner still
+        // sees all admins (allowed == null).
+        Set<UUID> allowed = (!isOwner(actor) && adminId == null)
+                ? hierarchy.adminIdsOfSuperAdmin(actor.getId()) : null;
+        var rows = operationsService.daily(date, adminId, allowed);
         return ResponseEntity.ok(ApiResponse.ok(rows));
     }
 
