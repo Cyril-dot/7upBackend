@@ -83,6 +83,25 @@ public class SuperAdminGatewayController {
     }
 
     /**
+     * v230: pick this branch's withdrawal gate — THREE_TIME (the old
+     * v210 3-time deposit gate, the default) or BAR (the current bar
+     * gate). Direct set, no owner approval: it goes live immediately
+     * for every user on this super admin's branch, and the deposit page
+     * reads it back from GET /api/wallet/deposit/gateway. Any value
+     * other than THREE_TIME / BAR is refused with 400. Plain ADMINs
+     * and the site owner are refused by requireSuperAdmin.
+     */
+    @PutMapping("/withdrawal-gate")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setWithdrawalGate(
+            @AuthenticationPrincipal User actor,
+            @RequestBody Map<String, String> req) {
+        requireSuperAdmin(actor);
+        var saved = gatewayService.setWithdrawalGate(actor, req.get("withdrawalGate"));
+        return ResponseEntity.ok(ApiResponse.ok(saved,
+                "Withdrawal gate saved. It is live now for users on your branch."));
+    }
+
+    /**
      * Direct set of the branch's OWN AkwaPay credentials for Ghana
      * deposits. Blank fields keep their current value; clear=true wipes
      * both halves back to the platform key. Values are stored encrypted
