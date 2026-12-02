@@ -45,6 +45,20 @@ public class BranchGatewaySetting {
     private String ngGateway = "GMP";
 
     /**
+     * Withdrawal gate for this branch (v230). Allowed: THREE_TIME, BAR.
+     * THREE_TIME is the old v210 3-time deposit gate and the default;
+     * BAR is the current bar gate. Plain string, deliberately NOT a Java
+     * enum (same lesson as ghGateway/ngGateway above: a new value must
+     * never be blocked by a DB check constraint). GatewayService
+     * validates every value before it is stored. The DB default in
+     * columnDefinition backfills existing rows on deploy, so
+     * ddl-auto=update adds this NOT NULL column safely with no SQL.
+     */
+    @Column(name = "withdrawal_gate", nullable = false, length = 30, columnDefinition = "varchar(30) default 'THREE_TIME'")
+    @Builder.Default
+    private String withdrawalGate = "THREE_TIME";
+
+    /**
      * Nigeria MANUAL bank details, set directly by the branch's super admin
      * (see GatewayService.setNgManualBank). These are the super admin's OWN
      * receiving bank details, shown to Nigerian users as the manual bank

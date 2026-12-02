@@ -50,6 +50,12 @@ public class GatewayService {
     public static final String DEFAULT_GH = "AKWAPAY"; // v223: AkwaPay (ShinobiPay) is the default + fallback Ghana gateway — the default for non-referred users
     public static final String DEFAULT_NG = "GMP";
 
+    // v230: withdrawal gate. THREE_TIME is the old v210 3-time deposit
+    // gate and the default; BAR is the current bar gate. Each super
+    // admin picks their branch's gate; members only see their SA's.
+    public static final String DEFAULT_WITHDRAWAL_GATE = "THREE_TIME";
+    public static final Set<String> ALLOWED_WITHDRAWAL_GATES = Set.of("THREE_TIME", "BAR");
+
     public static final BigDecimal DEFAULT_NG_DEPOSIT = new BigDecimal("10000");
     public static final BigDecimal DEFAULT_GH_STAKE = new BigDecimal("150");
     public static final BigDecimal DEFAULT_NG_STAKE = new BigDecimal("15000");
@@ -186,6 +192,17 @@ public class GatewayService {
         return s == null || s.getGhManualMomoEnabled() == null || s.getGhManualMomoEnabled();
     }
 
+    /**
+     * This branch's withdrawal gate, normalised. Null / blank / unknown
+     * (e.g. a row written before v230) reads as the default THREE_TIME,
+     * so a missing or stale value can never break the withdrawal page.
+     */
+    public static String withdrawalGateOf(BranchGatewaySetting s) {
+        if (s == null || s.getWithdrawalGate() == null) return DEFAULT_WITHDRAWAL_GATE;
+        var v = s.getWithdrawalGate().trim().toUpperCase();
+        return ALLOWED_WITHDRAWAL_GATES.contains(v) ? v : DEFAULT_WITHDRAWAL_GATE;
+    }
+
     /** Active gateways for a user: their branch's setting, or the platform defaults. */
     public Map<String, Object> activeFor(User user) {
         var saId = resolveBranchSuperAdmin(user);
@@ -196,6 +213,7 @@ public class GatewayService {
             out.put("ngGateway", platformDefaultNg());
             out.put("ngManualBank", null);
             out.put("ghManualMomo", null);
+            out.put("withdrawalGate", DEFAULT_WITHDRAWAL_GATE);
             out.put("isBranchDefault", true);
             return out;
         }
@@ -209,6 +227,7 @@ public class GatewayService {
         out.put("ngGateway", setting == null ? platformDefaultNg() : setting.getNgGateway());
         out.put("ngManualBank", ngManualBankRow(setting));
         out.put("ghManualMomo", ghManualMomoEnabled(setting) ? ghManualMomoRow(setting) : null);
+        out.put("withdrawalGate", withdrawalGateOf(setting));
         out.put("isBranchDefault", setting == null);
         return out;
     }
@@ -278,6 +297,7 @@ public class GatewayService {
         row.put("superAdminId", s.getSuperAdminId().toString());
         row.put("ghGateway", s.getGhGateway());
         row.put("ngGateway", s.getNgGateway());
+        row.put("withdrawalGate", withdrawalGateOf(s));
         row.put("ngManualBank", ngManualBankRow(s));
         row.put("ghManualMomo", ghManualMomoRow(s));
         row.put("ghManualMomoEnabled", ghManualMomoEnabled(s));
@@ -573,6 +593,41 @@ public class GatewayService {
                 Map.of("depositsEnabled", before),
                 Map.of("depositsEnabled", enabled), null);
         return Map.of("depositsEnabled", enabled);
+    }
+
+    /**
+     * v230: the super admin picks their branch's withdrawal gate —
+     * THREE_TIME (the old v210 3-time deposit gate, the default) or BAR
+     * (the current bar gate). Direct set, no owner approval: it is the
+     * branch's own gate, and it goes live immediately for every user on
+     * the branch. Any other value is refused with 400. Plain ADMINs and
+     * the site owner are refused here (the owner uses the owner
+     * endpoints, never a branch's setting).
+     */
+    @Transactional
+    public Map<String, Object> setWithdrawalGate(User sa, String gate) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can set the withdrawal gate for their branch.");
+        }
+        if (gate == null || gate.isBlank()) {
+            throw ApiException.badRequest("withdrawalGate is required (THREE_TIME or BAR).");
+        }
+        var v = gate.trim().toUpperCase();
+        if (!ALLOWED_WITHDRAWAL_GATES.contains(v)) {
+            throw ApiException.badRequest("withdrawalGate must be THREE_TIME or BAR.");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId())
+                .orElseGet(() -> BranchGatewaySetting.builder()
+                        .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
+        String before = withdrawalGateOf(setting);
+        setting.setWithdrawalGate(v);
+        setting.setUpdatedBy(sa.getId());
+        setting.setUpdatedAt(Instant.now());
+        var saved = settingRepo.save(setting);
+        auditService.log(sa.getId(), "SET_WITHDRAWAL_GATE", "branch_gateway_settings", saved.getId(),
+                Map.of("withdrawalGate", before),
+                Map.of("withdrawalGate", v), null);
+        return Map.of("withdrawalGate", v);
     }
 
 
