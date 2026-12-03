@@ -10,6 +10,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
@@ -42,8 +43,8 @@ public class SuperAdminUserManagementService {
         // A deactivated admin stops earning: deactivate their active referral
         // links so no new signups attribute to them. (Attribution itself also
         // skips DISABLED owners, so existing referrals stop paying too.)
-        // Reactivation deliberately does NOT restore links — the admin creates
-        // a new link if they return.
+        // v234: reactivation restores the newest link (see activateUser), so
+        // a deactivate/reactivate cycle no longer silently forces a new code.
         int deactivatedLinks = 0;
         for (var link : linkRepo.findByAdminId(userId)) {
             if (link.isActive()) {
@@ -85,6 +86,24 @@ public class SuperAdminUserManagementService {
         userRepo.save(user);
 
         log.info("activateUser: userId='{}' set to ACTIVE by adminId='{}'", userId, adminId);
+
+        // v234: restore the admin's newest referral link — the same code they
+        // shared before deactivation — so a deactivate/reactivate cycle can
+        // no longer silently force a new code on them. While DISABLED the
+        // links stayed inactive and attribution skips DISABLED owners, so
+        // nothing earned during the deactivation itself. Only the newest
+        // non-expired link is restored; older ones stay inactive.
+        Instant now = Instant.now();
+        linkRepo.findByAdminId(userId).stream()
+                .filter(l -> !l.isActive())
+                .filter(l -> l.getExpiresAt() == null || l.getExpiresAt().isAfter(now))
+                .findFirst()
+                .ifPresent(l -> {
+                    l.setActive(true);
+                    linkRepo.save(l);
+                    log.info("activateUser: restored referral link code={} for userId='{}'",
+                            l.getCode(), userId);
+                });
 
         return new SuperAdminDtos.UserStatusUpdateDto(
                 user.getId(),

@@ -11,7 +11,20 @@ import java.util.Optional;
 import java.util.UUID;
 
 public interface ReferralLinkRepository extends JpaRepository<ReferralLink, UUID> {
-    List<ReferralLink> findByAdminId(UUID adminId);
+    /**
+     * v234: deterministic order — newest first, id as tie-break. Every caller
+     * that picks "the" link (newestActiveLink, getLinksForAdmin, the SA
+     * panels' findFirst) used to get Postgres's arbitrary row order, so once
+     * an admin had two active links minted in the same millisecond the
+     * displayed code flipped randomly between loads. Ordering here fixes
+     * all of them at once; no caller depends on unordered order.
+     */
+    @Query("""
+    SELECT l FROM ReferralLink l
+    WHERE l.adminId = :adminId
+    ORDER BY l.createdAt DESC, l.id DESC
+    """)
+    List<ReferralLink> findByAdminId(@Param("adminId") UUID adminId);
 
     /**
      * v229: bulk counterpart of {@link #findByAdminId} — all links for a set

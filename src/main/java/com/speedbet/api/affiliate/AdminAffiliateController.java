@@ -40,11 +40,23 @@ public class AdminAffiliateController {
      * Creates a new referral link using the admin's current stored commission rate.
      * Rate is read from their active link — not hardcoded — so any rate Super Admin
      * has set is respected.
+     *
+     * v234: two changes. (1) ensureExisting=true (the Overview-tab backfill)
+     * is idempotent: when the admin already has an active link it is returned
+     * as-is and NOTHING is minted — the old unconditional mint is what made
+     * codes "change randomly" on flaky/failed GETs and double renders.
+     * (2) A deliberate create mints via createAdminLink, which deactivates
+     * the admin's other active links, so exactly one active code exists.
      */
     @PostMapping("/links")
     public ResponseEntity<ApiResponse<ReferralLink>> createLink(
             @AuthenticationPrincipal User admin,
             @Valid @RequestBody CreateLinkRequest req) {
+
+        if (req != null && Boolean.TRUE.equals(req.ensureExisting())) {
+            return ResponseEntity.ok(ApiResponse.ok(
+                    referralService.ensureAdminLink(admin.getId())));
+        }
 
         var activeLinks = referralService.getLinksForAdmin(admin.getId())
                 .stream()
@@ -56,7 +68,7 @@ public class AdminAffiliateController {
                 : activeLinks.get(0).getCommissionPercent();
 
         return ResponseEntity.ok(ApiResponse.ok(
-                referralService.createLink(admin.getId(), req.label(), currentRate, req.expiresAt())));
+                referralService.createAdminLink(admin.getId(), req.label(), currentRate, req.expiresAt())));
     }
 
     // ─── Stats & Referred Users ───────────────────────────────────────────────
@@ -103,6 +115,8 @@ public class AdminAffiliateController {
 
     public record CreateLinkRequest(
             @Size(max = 100) String label,
-            Instant expiresAt
+            Instant expiresAt,
+            /** v234: true when the call is the Overview-tab backfill — return the existing active link instead of minting. */
+            Boolean ensureExisting
     ) {}
 }
