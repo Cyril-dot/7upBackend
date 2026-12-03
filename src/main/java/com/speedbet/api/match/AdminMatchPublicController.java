@@ -31,7 +31,11 @@ public class AdminMatchPublicController {
 
     @GetMapping("/live")
     public ResponseEntity<ApiResponse<List<Match>>> liveAdminMatches() {
-        List<Match> matches = matchRepo.findBySourceAndStatus(MatchSource.ADMIN_CREATED, "LIVE");
+        // Live phases: LIVE + HALF_TIME + SECOND_HALF (the feed live endpoint
+        // already includes all three — HALF_TIME used to vanish from it too).
+        // Returning only "LIVE" hid auto matches for 60 of their 105 minutes.
+        List<Match> matches = matchRepo.findBySourceAndStatusIn(
+                MatchSource.ADMIN_CREATED, List.of("LIVE", "HALF_TIME", "SECOND_HALF"));
         log.info("GET /api/public/admin-matches/live — {} match(es)", matches.size());
         return ResponseEntity.ok(ApiResponse.ok(matches));
     }

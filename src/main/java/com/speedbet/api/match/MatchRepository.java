@@ -36,6 +36,9 @@ public interface MatchRepository extends JpaRepository<Match, UUID> {
 
     List<Match> findBySourceOrderByKickoffAtDesc(MatchSource source);
     List<Match> findBySourceAndStatus(MatchSource source, String status);
+
+    /** Admin live phases: a match is live through LIVE, HALF_TIME and SECOND_HALF. */
+    List<Match> findBySourceAndStatusIn(MatchSource source, List<String> statuses);
     List<Match> findByCreatedByAdminIdOrderByKickoffAtDesc(UUID createdByAdminId);
     List<Match> findByCreatedByAdminIdAndStatus(UUID createdByAdminId, String status);
     Optional<Match> findByExternalId(String externalId);
