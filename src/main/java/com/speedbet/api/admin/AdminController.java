@@ -85,7 +85,9 @@ public class AdminController {
         var label = req.getOrDefault("label", "My Link").toString();
         var commission = req.get("commissionPercent") != null
                 ? new BigDecimal(req.get("commissionPercent").toString()) : null;
-        var link = referralService.createLink(user.getId(), label, commission, null);
+        // v234: deliberate create — createAdminLink deactivates the admin's
+        // other active links so exactly one active code exists.
+        var link = referralService.createAdminLink(user.getId(), label, commission, null);
         return ResponseEntity.ok(ApiResponse.ok(link, "Referral link created"));
     }
 

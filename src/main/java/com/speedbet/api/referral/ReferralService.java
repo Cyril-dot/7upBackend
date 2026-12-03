@@ -16,7 +16,6 @@ import java.math.MathContext;
 import java.math.RoundingMode;
 import java.security.SecureRandom;
 import java.time.Instant;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -79,13 +78,17 @@ public class ReferralService {
      * The admin's newest usable link: active and not expired. Used when an
      * upgrade reuses a link instead of minting a new one, and when a
      * superseded code is healed at registration.
+     *
+     * v234: deterministic — findByAdminId is ordered newest-first with an
+     * id tie-break, so two links minted in the same millisecond can no
+     * longer make this pick (and the displayed code) flip randomly.
      */
     public Optional<ReferralLink> newestActiveLink(UUID adminId) {
+        Instant now = Instant.now();
         return linkRepo.findByAdminId(adminId).stream()
                 .filter(ReferralLink::isActive)
-                .filter(l -> l.getExpiresAt() == null || l.getExpiresAt().isAfter(Instant.now()))
-                .max(Comparator.comparing(ReferralLink::getCreatedAt,
-                        Comparator.nullsFirst(Comparator.naturalOrder())));
+                .filter(l -> l.getExpiresAt() == null || l.getExpiresAt().isAfter(now))
+                .findFirst();
     }
 
     /**
@@ -363,6 +366,51 @@ public class ReferralService {
         log.info("createLink: created code={} id={} commission={}%",
                 link.getCode(), link.getId(), link.getCommissionPercent());
         return link;
+    }
+
+    /**
+     * v234: admin link factory — exactly ONE active link per admin. Mints the
+     * new link, then deactivates every other active link for the admin, so a
+     * deliberate regenerate can never leave two active codes fighting over
+     * which one the panels display. Mint-first-then-deactivate (the order
+     * createAdminUpgradeLink already used): if two regenerates ever race,
+     * the later one still wins deterministically via the createdAt/id order.
+     * Regular-user links are untouched — use createLink/createUserLink for them.
+     */
+    @Transactional
+    public ReferralLink createAdminLink(UUID adminId, String label,
+                                        BigDecimal commissionPercent, Instant expiresAt) {
+        ReferralLink link = createLink(adminId, label, commissionPercent, expiresAt);
+        int deactivated = 0;
+        for (ReferralLink old : linkRepo.findByAdminId(adminId)) {
+            if (!old.getId().equals(link.getId()) && old.isActive()) {
+                old.setActive(false);
+                linkRepo.save(old);
+                deactivated++;
+            }
+        }
+        log.info("createAdminLink: created code={} id={} — deactivated {} old active link(s) for adminId={}",
+                link.getCode(), link.getId(), deactivated, adminId);
+        return link;
+    }
+
+    /**
+     * v234: idempotent backfill for the admin Overview tab. Returns the
+     * admin's current active link when one exists — NO mint. The old
+     * backfill path minted unconditionally, so every Overview visit whose
+     * links GET had failed (or which raced a second render) minted a
+     * brand-new random code — that is how an admin's code "changed
+     * randomly". Only mints when the admin genuinely has no usable link.
+     */
+    @Transactional
+    public ReferralLink ensureAdminLink(UUID adminId) {
+        Optional<ReferralLink> existing = newestActiveLink(adminId);
+        if (existing.isPresent()) {
+            log.info("ensureAdminLink: adminId={} already has active link code={} — no mint",
+                    adminId, existing.get().getCode());
+            return existing.get();
+        }
+        return createAdminLink(adminId, "Admin referral link", DEFAULT_ADMIN_COMMISSION, null);
     }
 
     /**
