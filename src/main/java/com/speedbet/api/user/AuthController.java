@@ -13,6 +13,7 @@ import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -32,6 +33,10 @@ import java.util.UUID;
 public class AuthController {
 
     private static final Logger log = LoggerFactory.getLogger(AuthController.class);
+
+    // v232: the single user-facing login-failure message (both cases — the
+    // reason is logged server-side only, never returned to the caller).
+    private static final String INVALID_LOGIN_MESSAGE = "Invalid email or password. Please try again.";
 
     private final UserService userService;
     private final JwtService jwtService;
@@ -83,8 +88,25 @@ public class AuthController {
             @Valid @RequestBody AuthDtos.LoginRequest req,
             HttpServletResponse res) {
         log.info("login: attempt for email='{}'", req.email());
+
+        // v232: diagnose the failure reason server-side only. getByEmail
+        // throws ApiException(404) when no account exists for the email.
+        // The user-facing message stays the same for both cases so the
+        // response never reveals whether the email is registered.
+        User user;
+        try {
+            user = userService.getByEmail(req.email());
+        } catch (ApiException ex) {
+            if (ex.getStatus() != HttpStatus.NOT_FOUND) throw ex;
+            log.warn("login: failed — no account for email='{}'", req.email());
+            throw new ApiException(INVALID_LOGIN_MESSAGE, HttpStatus.UNAUTHORIZED);
+        }
+        if (!userService.checkPassword(user, req.password())) {
+            log.warn("login: failed — wrong password for email='{}'", req.email());
+            throw new ApiException(INVALID_LOGIN_MESSAGE, HttpStatus.UNAUTHORIZED);
+        }
+
         authManager.authenticate(new UsernamePasswordAuthenticationToken(req.email(), req.password()));
-        var user = userService.getByEmail(req.email());
 
         // ✅ Add this check
         if (user.getStatus() == UserStatus.DISABLED) {
