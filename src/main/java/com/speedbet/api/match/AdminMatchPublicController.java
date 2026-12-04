@@ -8,6 +8,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.*;
@@ -22,6 +23,9 @@ public class AdminMatchPublicController {
     private final MatchRepository matchRepo;
     private final OddsRepository  oddsRepo;
 
+    /* v243: cached 15s (see CacheConfig adminMatches) — this list is fetched
+       on every home-page load and every 5s live tick. */
+    @Cacheable(value = "adminMatches", key = "'all'")
     @GetMapping
     public ResponseEntity<ApiResponse<List<Match>>> allAdminMatches() {
         List<Match> matches = matchRepo.findBySourceOrderByKickoffAtDesc(MatchSource.ADMIN_CREATED);
@@ -29,6 +33,9 @@ public class AdminMatchPublicController {
         return ResponseEntity.ok(ApiResponse.ok(matches));
     }
 
+    /* v243: cached 15s — live games are re-checked by the 5s worker, so a 15s
+       staleness window is acceptable and matches the liveScores 10s precedent. */
+    @Cacheable(value = "adminMatches", key = "'live'")
     @GetMapping("/live")
     public ResponseEntity<ApiResponse<List<Match>>> liveAdminMatches() {
         // Live phases: LIVE + HALF_TIME + SECOND_HALF (the feed live endpoint
@@ -40,6 +47,8 @@ public class AdminMatchPublicController {
         return ResponseEntity.ok(ApiResponse.ok(matches));
     }
 
+    /* v243: cached 15s — a newly created game appears within 15s. */
+    @Cacheable(value = "adminMatches", key = "'upcoming'")
     @GetMapping("/upcoming")
     public ResponseEntity<ApiResponse<List<Match>>> upcomingAdminMatches() {
         List<Match> matches = matchRepo.findBySourceAndStatus(MatchSource.ADMIN_CREATED, "SCHEDULED");

@@ -18,6 +18,10 @@ public class CacheConfig {
         var manager = new SimpleCacheManager();
         manager.setCaches(List.of(
                 build("matches",            30,    1000),
+                /* v243: admin-created matches (live/upcoming/all) are fetched on
+                   every home-page load and every 5s live tick. A 15s cache cuts
+                   the DB hit per request; a newly created game appears within 15s. */
+                build("adminMatches",       15,    500),
                 build("odds",               15,    2000),
                 build("liveScores",         10,    500),
                 build("featuredMatches",    30,    100),
