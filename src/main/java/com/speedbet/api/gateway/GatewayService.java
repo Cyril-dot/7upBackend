@@ -1228,10 +1228,18 @@ public class GatewayService {
         if (ng != null) setting.setNgGateway(ng);
         setting.setUpdatedBy(owner.getId());
         setting.setUpdatedAt(Instant.now());
-        var saved = settingRepo.save(setting);
-        auditService.log(owner.getId(), "SET_BRANCH_GATEWAY", "branch_gateway_settings", saved.getId(),
-                before, Map.of("ghGateway", saved.getGhGateway(), "ngGateway", saved.getNgGateway()), null);
-        return saved;
+        /* v246: saveAndFlush + re-read, like the v242 min-deposit fix. The
+           gateway save had the same defect setBranchLimits had: plain
+           save() reports success from the in-memory entity, so a value
+           that never reached the database still showed as "live" — and
+           the next GET (refresh) showed the old gateway (AkwaPay).
+           Flushing here makes a persistence failure throw loudly inside
+           this call, and the returned row is re-read from the database. */
+        var saved = settingRepo.saveAndFlush(setting);
+        var persisted = settingRepo.findBySuperAdminId(saId).orElse(saved);
+        auditService.log(owner.getId(), "SET_BRANCH_GATEWAY", "branch_gateway_settings", persisted.getId(),
+                before, Map.of("ghGateway", persisted.getGhGateway(), "ngGateway", persisted.getNgGateway()), null);
+        return persisted;
     }
 
     private void supersedePending(User owner, UUID saId) {
@@ -1341,11 +1349,20 @@ public class GatewayService {
         if (ngV != null) setting.setNgGateway(ngV);
         setting.setUpdatedBy(sa.getId());
         setting.setUpdatedAt(Instant.now());
-        var saved = settingRepo.save(setting);
-        auditService.log(sa.getId(), "SET_OWN_GATEWAYS", "branch_gateway_settings", saved.getId(),
+        /* v246: saveAndFlush + re-read, like the v242 min-deposit fix. The
+           gateway toggle had the same defect setBranchLimits had: plain
+           save() reports success from the in-memory entity, so a value
+           that never reached the database still showed as "live" — and
+           the next GET (refresh) showed the old gateway (AkwaPay).
+           Flushing here makes a persistence failure throw loudly inside
+           this call, and the response is built from the row re-read from
+           the database, so the frontend can verify the save stuck. */
+        var saved = settingRepo.saveAndFlush(setting);
+        var persisted = settingRepo.findBySuperAdminId(sa.getId()).orElse(saved);
+        auditService.log(sa.getId(), "SET_OWN_GATEWAYS", "branch_gateway_settings", persisted.getId(),
                 Map.of("ghGateway", before.get("ghGateway"), "ngGateway", before.get("ngGateway")),
-                Map.of("ghGateway", saved.getGhGateway(), "ngGateway", saved.getNgGateway()), null);
-        return settingRow(saved);
+                Map.of("ghGateway", persisted.getGhGateway(), "ngGateway", persisted.getNgGateway()), null);
+        return settingRow(persisted);
     }
 
     // ─── Branch platform settings: per-branch limits ─────────────────
