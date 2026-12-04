@@ -401,16 +401,64 @@ public class ReferralService {
      * links GET had failed (or which raced a second render) minted a
      * brand-new random code — that is how an admin's code "changed
      * randomly". Only mints when the admin genuinely has no usable link.
+     *
+     * v238: heal + restore-before-mint. Admins who accumulated several
+     * active links (or whose links were all deactivated by a past
+     * deactivate cycle) kept getting a NEW code: with no active link the
+     * backfill minted fresh, and with several active links the pick could
+     * flip. Now this method first normalises to exactly one active link,
+     * and when there is no active link it RESTORES the newest inactive
+     * non-expired link instead of minting — the admin keeps the code they
+     * already shared. A fresh code is minted only when the admin has no
+     * link row at all.
      */
     @Transactional
     public ReferralLink ensureAdminLink(UUID adminId) {
+        normalizeAdminLinks(adminId);
         Optional<ReferralLink> existing = newestActiveLink(adminId);
         if (existing.isPresent()) {
             log.info("ensureAdminLink: adminId={} already has active link code={} — no mint",
                     adminId, existing.get().getCode());
             return existing.get();
         }
+        Instant now = Instant.now();
+        Optional<ReferralLink> restore = linkRepo.findByAdminId(adminId).stream()
+                .filter(l -> !l.isActive())
+                .filter(l -> l.getExpiresAt() == null || l.getExpiresAt().isAfter(now))
+                .findFirst();
+        if (restore.isPresent()) {
+            ReferralLink link = restore.get();
+            link.setActive(true);
+            linkRepo.save(link);
+            log.info("ensureAdminLink: adminId={} restored inactive link code={} — no mint",
+                    adminId, link.getCode());
+            return link;
+        }
         return createAdminLink(adminId, "Admin referral link", DEFAULT_ADMIN_COMMISSION, null);
+    }
+
+    /**
+     * v238: keep exactly ONE active link per admin — the newest
+     * (createdAt DESC, id DESC, per findByAdminId). Any extra active links
+     * (minted before v234's exactly-one-active rule) are deactivated, so
+     * no pick anywhere can ever flip between two live codes again.
+     * Idempotent: a second call is a no-op.
+     */
+    @Transactional
+    public void normalizeAdminLinks(UUID adminId) {
+        boolean seenActive = false;
+        int deactivated = 0;
+        for (ReferralLink l : linkRepo.findByAdminId(adminId)) {
+            if (!l.isActive()) continue;
+            if (!seenActive) { seenActive = true; continue; }
+            l.setActive(false);
+            linkRepo.save(l);
+            deactivated++;
+        }
+        if (deactivated > 0) {
+            log.info("normalizeAdminLinks: adminId={} deactivated {} extra active link(s)",
+                    adminId, deactivated);
+        }
     }
 
     /**
