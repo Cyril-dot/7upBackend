@@ -29,6 +29,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @RestController
@@ -270,10 +271,14 @@ public class SuperAdminController {
     @GetMapping("/metrics")
     public ResponseEntity<ApiResponse<Map<String, Object>>> metrics(
             @AuthenticationPrincipal User actor) {
+        // v244: the single-SA counts go through the bulk helpers (2 queries)
+        // instead of the old subtreeUserCount (one links query per admin).
         long totalUsers  = isOwner(actor) ? userRepo.count()
-                : hierarchy.subtreeUserCount(actor.getId());
+                : hierarchy.subtreeUserCountsBySuperAdmin(List.of(actor.getId()))
+                        .getOrDefault(actor.getId(), 0L);
         long totalAdmins = isOwner(actor) ? userRepo.countByRole(UserRole.ADMIN)
-                : hierarchy.adminIdsOfSuperAdmin(actor.getId()).size();
+                : hierarchy.adminCountsBySuperAdmin(List.of(actor.getId()))
+                        .getOrDefault(actor.getId(), 0L);
         return ResponseEntity.ok(ApiResponse.ok(Map.of(
                 "totalUsers",  totalUsers,
                 "totalAdmins", totalAdmins,
@@ -334,7 +339,8 @@ public class SuperAdminController {
             return ResponseEntity.ok(ApiResponse.ok(queryService.getRevenueOverview()));
         }
         return ResponseEntity.ok(ApiResponse.ok(queryService.getRevenueOverview(
-                hierarchy.subtreeWalletIds(actor.getId()))));
+                hierarchy.subtreeWalletIdsBySuperAdmin(List.of(actor.getId()))
+                        .getOrDefault(actor.getId(), Set.of()))));
     }
 
     /**
@@ -396,7 +402,8 @@ public class SuperAdminController {
             return ResponseEntity.ok(ApiResponse.ok(queryService.getCountryRevenueOverview()));
         }
         return ResponseEntity.ok(ApiResponse.ok(queryService.getCountryRevenueOverview(
-                hierarchy.subtreeWalletIds(actor.getId()))));
+                hierarchy.subtreeWalletIdsBySuperAdmin(List.of(actor.getId()))
+                        .getOrDefault(actor.getId(), Set.of()))));
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -569,7 +576,8 @@ public class SuperAdminController {
         }
         return ResponseEntity.ok(ApiResponse.ok(
                 new PageResponse<>(queryService.listTransactions(kind, status, walletId, from, to, pageable,
-                        hierarchy.subtreeWalletIds(actor.getId())))));
+                        hierarchy.subtreeWalletIdsBySuperAdmin(List.of(actor.getId()))
+                                .getOrDefault(actor.getId(), Set.of())))));
     }
 
     // ══════════════════════════════════════════════════════════════════════════

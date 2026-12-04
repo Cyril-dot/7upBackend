@@ -22,6 +22,11 @@ public class CacheConfig {
                    every home-page load and every 5s live tick. A 15s cache cuts
                    the DB hit per request; a newly created game appears within 15s. */
                 build("adminMatches",       15,    500),
+                /* v244: owner dashboards (site-owner dashboard + stats overview /
+                   super-admins / admins) are batched now, but repeat loads are
+                   still one round of aggregate queries — a 30s cache makes them
+                   instant. A newly created SA/admin appears within 30s. */
+                build("ownerStats",         30,    100),
                 build("odds",               15,    2000),
                 build("liveScores",         10,    500),
                 build("featuredMatches",    30,    100),

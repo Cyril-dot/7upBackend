@@ -1,10 +1,12 @@
 package com.speedbet.api.referral;
 
+import com.speedbet.api.user.UserRole;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -16,6 +18,24 @@ public interface ReferralRepository extends JpaRepository<Referral, UUID> {
     List<Referral> findByLinkId(UUID linkId);
 
     List<Referral> findByLinkIdIn(java.util.Collection<UUID> linkIds);
+
+    /**
+     * v244: subtree referred-user counts per super admin in ONE query (was one
+     * query per admin per SA in every owner dashboard). Joins referrals &rarr;
+     * links &rarr; admins; counts DISTINCT referred users per SA. Matches
+     * HierarchyService.subtreeUserIds() semantics exactly: ALL links, active
+     * or not, no other filter. Rows only exist for SAs with at least one
+     * referred user; missing SA = 0.
+     */
+    @Query("""
+        SELECT a.createdByAdminId, COUNT(DISTINCT r.userId)
+        FROM Referral r, ReferralLink l, com.speedbet.api.user.User a
+        WHERE r.linkId = l.id AND l.adminId = a.id
+          AND a.role = :role AND a.createdByAdminId IN :saIds
+        GROUP BY a.createdByAdminId
+        """)
+    List<Object[]> countSubtreeUsersBySuperAdmin(@Param("role") UserRole role,
+            @Param("saIds") Collection<UUID> saIds);
 
     @Query("SELECT r FROM Referral r WHERE r.linkId IN " +
             "(SELECT l.id FROM ReferralLink l WHERE l.adminId = :adminId)")

@@ -8,6 +8,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.math.BigDecimal;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -16,6 +17,12 @@ import java.util.UUID;
 public interface AffiliateCommissionBalanceRepository extends JpaRepository<AffiliateCommissionBalance, UUID> {
 
     Optional<AffiliateCommissionBalance> findByUserId(UUID userId);
+
+    /**
+     * v244: commission balances for a SET of users in ONE query (was one
+     * query per SA/admin in the owner stats endpoints).
+     */
+    List<AffiliateCommissionBalance> findByUserIdIn(Collection<UUID> userIds);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT b FROM AffiliateCommissionBalance b WHERE b.userId = :userId")

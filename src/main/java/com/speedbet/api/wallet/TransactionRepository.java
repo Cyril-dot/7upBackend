@@ -2,6 +2,7 @@ package com.speedbet.api.wallet;
 
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import com.speedbet.api.user.UserRole;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Query;
@@ -284,6 +285,89 @@ public interface TransactionRepository
     List<CurrencySumProjection> sumByKindSinceAndWalletIdInGrouped(
             @Param("kind") TxKind kind, @Param("since") Instant since,
             @Param("walletIds") java.util.Collection<java.util.UUID> walletIds);
+
+    // ─── v244: batched dashboard sums ─────────────────────────────────────
+    // The owner dashboards used to run one money/count query per SA (or per
+    // admin) over that row's wallet set. These run ONE query per (kind, window)
+    // for the WHOLE set, grouped by super admin (or by admin). The two halves
+    // per SA mirror HierarchyService.subtreeWalletIds: referred users' wallets
+    // + the admins' own wallets. An admin's own sums count ONLY their
+    // referred users' wallets (never their own wallet).
+
+    /** Per-SA per-currency sums for one TxKind over referred users' wallets. */
+    @Query("""
+        SELECT a.createdByAdminId, w.currency, COALESCE(SUM(t.amount), 0)
+        FROM Transaction t, Wallet w, com.speedbet.api.referral.Referral r,
+             com.speedbet.api.referral.ReferralLink l, com.speedbet.api.user.User a
+        WHERE t.walletId = w.id AND w.userId = r.userId AND r.linkId = l.id AND l.adminId = a.id
+          AND a.role = :role AND a.createdByAdminId IN :saIds AND t.kind = :kind
+          AND (:since IS NULL OR t.createdAt >= :since)
+        GROUP BY a.createdByAdminId, w.currency
+        """)
+    List<Object[]> sumByKindSinceGroupedBySuperAdmin(@Param("role") UserRole role,
+            @Param("saIds") Collection<UUID> saIds, @Param("kind") TxKind kind,
+            @Param("since") Instant since);
+
+    /** Per-SA per-currency sums for one TxKind over the admins' own wallets. */
+    @Query("""
+        SELECT a.createdByAdminId, w.currency, COALESCE(SUM(t.amount), 0)
+        FROM Transaction t, Wallet w, com.speedbet.api.user.User a
+        WHERE t.walletId = w.id AND w.userId = a.id
+          AND a.role = :role AND a.createdByAdminId IN :saIds AND t.kind = :kind
+          AND (:since IS NULL OR t.createdAt >= :since)
+        GROUP BY a.createdByAdminId, w.currency
+        """)
+    List<Object[]> sumByKindSinceGroupedBySuperAdminOwn(@Param("role") UserRole role,
+            @Param("saIds") Collection<UUID> saIds, @Param("kind") TxKind kind,
+            @Param("since") Instant since);
+
+    /** Per-SA counts for one TxKind over referred users' wallets. */
+    @Query("""
+        SELECT a.createdByAdminId, COUNT(t)
+        FROM Transaction t, Wallet w, com.speedbet.api.referral.Referral r,
+             com.speedbet.api.referral.ReferralLink l, com.speedbet.api.user.User a
+        WHERE t.walletId = w.id AND w.userId = r.userId AND r.linkId = l.id AND l.adminId = a.id
+          AND a.role = :role AND a.createdByAdminId IN :saIds AND t.kind = :kind
+        GROUP BY a.createdByAdminId
+        """)
+    List<Object[]> countByKindGroupedBySuperAdmin(@Param("role") UserRole role,
+            @Param("saIds") Collection<UUID> saIds, @Param("kind") TxKind kind);
+
+    /** Per-SA counts for one TxKind over the admins' own wallets. */
+    @Query("""
+        SELECT a.createdByAdminId, COUNT(t)
+        FROM Transaction t, Wallet w, com.speedbet.api.user.User a
+        WHERE t.walletId = w.id AND w.userId = a.id
+          AND a.role = :role AND a.createdByAdminId IN :saIds AND t.kind = :kind
+        GROUP BY a.createdByAdminId
+        """)
+    List<Object[]> countByKindGroupedBySuperAdminOwn(@Param("role") UserRole role,
+            @Param("saIds") Collection<UUID> saIds, @Param("kind") TxKind kind);
+
+    /** Per-admin per-currency sums for one TxKind over that admin's referred users' wallets. */
+    @Query("""
+        SELECT l.adminId, w.currency, COALESCE(SUM(t.amount), 0)
+        FROM Transaction t, Wallet w, com.speedbet.api.referral.Referral r,
+             com.speedbet.api.referral.ReferralLink l
+        WHERE t.walletId = w.id AND w.userId = r.userId AND r.linkId = l.id
+          AND l.adminId IN :adminIds AND t.kind = :kind
+          AND (:since IS NULL OR t.createdAt >= :since)
+        GROUP BY l.adminId, w.currency
+        """)
+    List<Object[]> sumByKindSinceGroupedByAdmin(@Param("adminIds") Collection<UUID> adminIds,
+            @Param("kind") TxKind kind, @Param("since") Instant since);
+
+    /** Per-admin counts for one TxKind over that admin's referred users' wallets. */
+    @Query("""
+        SELECT l.adminId, COUNT(t)
+        FROM Transaction t, Wallet w, com.speedbet.api.referral.Referral r,
+             com.speedbet.api.referral.ReferralLink l
+        WHERE t.walletId = w.id AND w.userId = r.userId AND r.linkId = l.id
+          AND l.adminId IN :adminIds AND t.kind = :kind
+        GROUP BY l.adminId
+        """)
+    List<Object[]> countByKindGroupedByAdmin(@Param("adminIds") Collection<UUID> adminIds,
+            @Param("kind") TxKind kind);
 
     /** Per-currency sums for one TxKind, platform-wide. */
     @Query("""
