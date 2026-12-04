@@ -286,7 +286,7 @@ public class SuperAdminCommissionController {
         if (isOwner(actor)) {
             return ResponseEntity.ok(ApiResponse.ok(countryReportService.buildDaily(days)));
         }
-        return ResponseEntity.ok(ApiResponse.ok(countryReportService.buildDaily(days, hierarchy.subtreeWalletIds(actor.getId()), hierarchy.adminIdsOfSuperAdmin(actor.getId()))));
+        return ResponseEntity.ok(ApiResponse.ok(countryReportService.buildDaily(days, hierarchy.subtreeWalletIdsBySuperAdmin(List.of(actor.getId())).getOrDefault(actor.getId(), Set.of()), hierarchy.adminIdsOfSuperAdmin(actor.getId()))));
     }
 
     @GetMapping("/country-report/weekly")
@@ -296,6 +296,6 @@ public class SuperAdminCommissionController {
         if (isOwner(actor)) {
             return ResponseEntity.ok(ApiResponse.ok(countryReportService.buildWeekly(weeks)));
         }
-        return ResponseEntity.ok(ApiResponse.ok(countryReportService.buildWeekly(weeks, hierarchy.subtreeWalletIds(actor.getId()), hierarchy.adminIdsOfSuperAdmin(actor.getId()))));
+        return ResponseEntity.ok(ApiResponse.ok(countryReportService.buildWeekly(weeks, hierarchy.subtreeWalletIdsBySuperAdmin(List.of(actor.getId())).getOrDefault(actor.getId(), Set.of()), hierarchy.adminIdsOfSuperAdmin(actor.getId()))));
     }
 }

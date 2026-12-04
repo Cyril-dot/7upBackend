@@ -11,8 +11,8 @@ import com.speedbet.api.user.UserRole;
 import com.speedbet.api.user.UserStatus;
 import com.speedbet.api.wallet.TransactionRepository;
 import com.speedbet.api.wallet.TxKind;
-import com.speedbet.api.wallet.WalletRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -21,7 +21,11 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.stream.Collectors;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,7 +60,6 @@ public class OwnerStatsService {
     private final UserRepository userRepo;
     private final HierarchyService hierarchy;
     private final TransactionRepository txRepo;
-    private final WalletRepository walletRepo;
     private final ReferralLinkRepository linkRepo;
     private final ReferralRepository referralRepo;
     private final AffiliateCommissionBalanceRepository commissionRepo;
@@ -64,25 +67,29 @@ public class OwnerStatsService {
 
     // ─── Overview ────────────────────────────────────────────────────────────
 
+    @Cacheable(value = "ownerStats", key = "'overview'")
     public Map<String, Object> overview() {
         Instant today = Instant.now().truncatedTo(ChronoUnit.DAYS);
         Instant yesterday = today.minus(1, ChronoUnit.DAYS);
         Instant last7 = today.minus(6, ChronoUnit.DAYS);
         Instant last30 = today.minus(29, ChronoUnit.DAYS);
 
-        var users = userRepo.findAllByRole(UserRole.USER);
+        // v244: counts from the DB, not a full users-table load; and the
+        // per-admin superAdminOfAdmin lookup (2 queries per admin) is an
+        // in-memory set test against the SA ids we already load.
         var admins = userRepo.findAllByRole(UserRole.ADMIN);
         var sas = userRepo.findAllByRole(UserRole.SUPER_ADMIN);
+        var saIds = new HashSet<>(sas.stream().map(User::getId).toList());
 
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("totalUsers", users.size());
-        out.put("activeUsers", countStatus(users, UserStatus.ACTIVE));
+        out.put("totalUsers", userRepo.count());
+        out.put("activeUsers", userRepo.countByRoleAndStatus(UserRole.USER, UserStatus.ACTIVE));
         out.put("totalAdmins", admins.size());
         out.put("activeAdmins", countStatus(admins, UserStatus.ACTIVE));
         out.put("totalSuperAdmins", sas.size());
         out.put("activeSuperAdmins", countStatus(sas, UserStatus.ACTIVE));
         out.put("ownerDirectAdmins", admins.stream()
-                .filter(a -> hierarchy.superAdminOfAdmin(a.getId()).isEmpty()).count());
+                .filter(a -> a.getCreatedByAdminId() == null || !saIds.contains(a.getCreatedByAdminId())).count());
 
         out.put("depositsToday", moneyMap(txRepo.sumAllByKindSinceGrouped(TxKind.DEPOSIT, today)));
         out.put("depositsYesterday", moneyMapBetween(TxKind.DEPOSIT, yesterday, today));
@@ -108,12 +115,15 @@ public class OwnerStatsService {
 
         // Biggest branch by referred-user count, and by deposit count (count,
         // not amount — ranking by amount across currencies would be meaningless).
+        // v244: both counts batched for all SAs (2 queries) — the old loop ran
+        // subtreeWalletIds + subtreeUserCount + a tx count per SA.
+        var userCounts = hierarchy.subtreeUserCountsBySuperAdmin(saIds);
+        var depCounts = depositCountsBySuperAdmin(saIds);
         Map<String, Object> biggestByUsers = null;
         Map<String, Object> biggestByDeposits = null;
         for (var sa : sas) {
-            var wallets = hierarchy.subtreeWalletIds(sa.getId());
-            long userCount = hierarchy.subtreeUserCount(sa.getId());
-            long depCount = wallets.isEmpty() ? 0 : txRepo.countByKindAndWalletIdIn(TxKind.DEPOSIT, wallets);
+            long userCount = userCounts.getOrDefault(sa.getId(), 0L);
+            long depCount = depCounts.getOrDefault(sa.getId(), 0L);
             if (biggestByUsers == null || userCount > (long) biggestByUsers.get("userCount")) {
                 biggestByUsers = Map.of("id", (Object) sa.getId(), "email", (Object) sa.getEmail(),
                         "userCount", (Object) userCount);
@@ -132,26 +142,40 @@ public class OwnerStatsService {
 
     // ─── Super admins ────────────────────────────────────────────────────────
 
+    @Cacheable(value = "ownerStats", key = "'superAdmins'")
     public List<Map<String, Object>> superAdmins() {
         Instant today = Instant.now().truncatedTo(ChronoUnit.DAYS);
         Instant last30 = today.minus(29, ChronoUnit.DAYS);
+        // v244: everything batched for all SAs — the old loop ran
+        // subtreeWalletIds + admins + commission + subtreeUserCount + 4 money
+        // sums + a deposit count PER SA (~2N+13 queries per SA).
+        var sas = userRepo.findAllByRole(UserRole.SUPER_ADMIN);
+        var saIds = sas.stream().map(User::getId).toList();
+        var adminsBySa = hierarchy.adminsBySuperAdmin(saIds);
+        var userCounts = hierarchy.subtreeUserCountsBySuperAdmin(saIds);
+        var balances = commissionRepo.findByUserIdIn(saIds).stream()
+                .collect(Collectors.toMap(b -> b.getUserId(), b -> b));
+        var depToday = moneySumsBySuperAdmin(TxKind.DEPOSIT, today, saIds);
+        var dep30 = moneySumsBySuperAdmin(TxKind.DEPOSIT, last30, saIds);
+        var depAll = moneySumsBySuperAdmin(TxKind.DEPOSIT, null, saIds);
+        var wdAll = moneySumsBySuperAdmin(TxKind.WITHDRAW, null, saIds);
+        var depCounts = depositCountsBySuperAdmin(saIds);
         var out = new ArrayList<Map<String, Object>>();
-        for (var sa : userRepo.findAllByRole(UserRole.SUPER_ADMIN)) {
-            var wallets = hierarchy.subtreeWalletIds(sa.getId());
-            var admins = hierarchy.adminsOfSuperAdmin(sa.getId());
+        for (var sa : sas) {
+            var admins = adminsBySa.getOrDefault(sa.getId(), List.of());
             Map<String, Object> row = userRow(sa);
             row.put("commissionRate", sa.getSuperAdminCommissionPercent());
-            var bal = commissionRepo.findByUserId(sa.getId()).orElse(null);
+            var bal = balances.get(sa.getId());
             row.put("commissionBalanceGhs", bal == null ? BigDecimal.ZERO : bal.getBalance());
             row.put("commissionEarnedLifetimeGhs", bal == null ? BigDecimal.ZERO : bal.getTotalEarnedLifetime());
             row.put("adminCount", admins.size());
             row.put("activeAdminCount", countStatus(admins, UserStatus.ACTIVE));
-            row.put("userCount", hierarchy.subtreeUserCount(sa.getId()));
-            row.put("depositsToday", moneyForWallets(TxKind.DEPOSIT, wallets, today));
-            row.put("depositsLast30Days", moneyForWallets(TxKind.DEPOSIT, wallets, last30));
-            row.put("depositsAllTime", moneyForWallets(TxKind.DEPOSIT, wallets, null));
-            row.put("withdrawalsAllTime", moneyForWallets(TxKind.WITHDRAW, wallets, null));
-            row.put("depositCount", wallets.isEmpty() ? 0 : txRepo.countByKindAndWalletIdIn(TxKind.DEPOSIT, wallets));
+            row.put("userCount", userCounts.getOrDefault(sa.getId(), 0L));
+            row.put("depositsToday", depToday.getOrDefault(sa.getId(), Map.of()));
+            row.put("depositsLast30Days", dep30.getOrDefault(sa.getId(), Map.of()));
+            row.put("depositsAllTime", depAll.getOrDefault(sa.getId(), Map.of()));
+            row.put("withdrawalsAllTime", wdAll.getOrDefault(sa.getId(), Map.of()));
+            row.put("depositCount", depCounts.getOrDefault(sa.getId(), 0L));
             row.put("admins", admins.stream().map(a -> Map.of(
                     "id", (Object) a.getId(),
                     "email", (Object) a.getEmail(),
@@ -165,47 +189,76 @@ public class OwnerStatsService {
 
     // ─── Admins ──────────────────────────────────────────────────────────────
 
+    @Cacheable(value = "ownerStats", key = "'admins'")
     public List<Map<String, Object>> admins() {
         Instant today = Instant.now().truncatedTo(ChronoUnit.DAYS);
         Instant last30 = today.minus(29, ChronoUnit.DAYS);
+        // v244: everything batched for all admins — the old loop ran ~12
+        // queries per admin (links + referrals + wallets + commission +
+        // super-admin lookup + SA lookup + 4 money sums + a deposit count).
+        var allAdmins = userRepo.findAllByRole(UserRole.ADMIN);
+        var adminIds = allAdmins.stream().map(User::getId).toList();
+        var linksByAdmin = linkRepo.findByAdminIdInOrderByCreatedAtDescIdDesc(adminIds).stream()
+                .collect(Collectors.groupingBy(l -> l.getAdminId()));
+        var linkIds = linksByAdmin.values().stream().flatMap(List::stream)
+                .map(l -> l.getId()).toList();
+        var referralsByLink = linkIds.isEmpty() ? Map.<UUID, List<com.speedbet.api.referral.Referral>>of()
+                : referralRepo.findByLinkIdIn(linkIds).stream()
+                        .collect(Collectors.groupingBy(r -> r.getLinkId()));
+        Map<UUID, Set<UUID>> referredUserIdsByAdmin = new HashMap<>();
+        for (var admin : allAdmins) {
+            Set<UUID> uids = new HashSet<>();
+            for (var l : linksByAdmin.getOrDefault(admin.getId(), List.of())) {
+                for (var r : referralsByLink.getOrDefault(l.getId(), List.of())) {
+                    uids.add(r.getUserId());
+                }
+            }
+            referredUserIdsByAdmin.put(admin.getId(), uids);
+        }
+        var balances = commissionRepo.findByUserIdIn(adminIds).stream()
+                .collect(Collectors.toMap(b -> b.getUserId(), b -> b));
+        var saById = userRepo.findAllByRole(UserRole.SUPER_ADMIN).stream()
+                .collect(Collectors.toMap(User::getId, u -> u));
+        var depToday = moneySumsByAdmin(TxKind.DEPOSIT, today, adminIds);
+        var dep30 = moneySumsByAdmin(TxKind.DEPOSIT, last30, adminIds);
+        var depAll = moneySumsByAdmin(TxKind.DEPOSIT, null, adminIds);
+        var wdAll = moneySumsByAdmin(TxKind.WITHDRAW, null, adminIds);
+        var depCounts = depositCountsByAdmin(adminIds);
         var out = new ArrayList<Map<String, Object>>();
-        for (var admin : userRepo.findAllByRole(UserRole.ADMIN)) {
-            var links = linkRepo.findByAdminId(admin.getId());
-            var referredUserIds = links.isEmpty() ? Set.<UUID>of()
-                    : referralRepo.findByLinkIdIn(links.stream().map(l -> l.getId()).toList())
-                            .stream().map(r -> r.getUserId()).collect(java.util.stream.Collectors.toSet());
-            var wallets = referredUserIds.isEmpty() ? Set.<UUID>of()
-                    : walletRepo.findAllByUserIdIn(referredUserIds).stream()
-                            .map(w -> w.getId()).collect(java.util.stream.Collectors.toSet());
+        for (var admin : allAdmins) {
+            var links = linksByAdmin.getOrDefault(admin.getId(), List.of());
             Map<String, Object> row = userRow(admin);
             // Commission rate = the admin's referral-link rate (their cut of
             // each referred deposit). First active link wins; null when they
-            // have no link yet.
+            // have no link yet. The bulk list keeps findByAdminId's newest-first
+            // order, so the pick is the same as before.
             row.put("commissionRate", links.stream().filter(l -> l.isActive()).findFirst()
                     .map(l -> (Object) l.getCommissionPercent())
                     .orElseGet(() -> links.stream().findFirst()
                             .map(l -> (Object) l.getCommissionPercent()).orElse(null)));
-            var bal = commissionRepo.findByUserId(admin.getId()).orElse(null);
+            var bal = balances.get(admin.getId());
             row.put("commissionBalanceGhs", bal == null ? BigDecimal.ZERO : bal.getBalance());
             row.put("commissionEarnedLifetimeGhs", bal == null ? BigDecimal.ZERO : bal.getTotalEarnedLifetime());
-            var saId = hierarchy.superAdminOfAdmin(admin.getId()).orElse(null);
+            // superAdminOfAdmin was 2 queries per admin; the SA map answers
+            // the same question in memory (parent must be a current SUPER_ADMIN).
+            var saId = admin.getCreatedByAdminId() != null && saById.containsKey(admin.getCreatedByAdminId())
+                    ? admin.getCreatedByAdminId() : null;
             row.put("superAdminId", saId);
             if (saId != null) {
-                var sa = userRepo.findById(saId).orElse(null);
-                row.put("superAdminEmail", sa == null ? null : sa.getEmail());
-                row.put("superAdminName", sa == null ? null
-                        : ((sa.getFirstName() == null ? "" : sa.getFirstName()) + " "
-                                + (sa.getLastName() == null ? "" : sa.getLastName())).trim());
+                var sa = saById.get(saId);
+                row.put("superAdminEmail", sa.getEmail());
+                row.put("superAdminName", ((sa.getFirstName() == null ? "" : sa.getFirstName()) + " "
+                        + (sa.getLastName() == null ? "" : sa.getLastName())).trim());
             } else {
                 row.put("superAdminEmail", null);
                 row.put("superAdminName", null);
             }
-            row.put("userCount", referredUserIds.size());
-            row.put("depositsToday", moneyForWallets(TxKind.DEPOSIT, wallets, today));
-            row.put("depositsLast30Days", moneyForWallets(TxKind.DEPOSIT, wallets, last30));
-            row.put("depositsAllTime", moneyForWallets(TxKind.DEPOSIT, wallets, null));
-            row.put("withdrawalsAllTime", moneyForWallets(TxKind.WITHDRAW, wallets, null));
-            row.put("depositCount", wallets.isEmpty() ? 0 : txRepo.countByKindAndWalletIdIn(TxKind.DEPOSIT, wallets));
+            row.put("userCount", referredUserIdsByAdmin.getOrDefault(admin.getId(), Set.of()).size());
+            row.put("depositsToday", depToday.getOrDefault(admin.getId(), Map.of()));
+            row.put("depositsLast30Days", dep30.getOrDefault(admin.getId(), Map.of()));
+            row.put("depositsAllTime", depAll.getOrDefault(admin.getId(), Map.of()));
+            row.put("withdrawalsAllTime", wdAll.getOrDefault(admin.getId(), Map.of()));
+            row.put("depositCount", depCounts.getOrDefault(admin.getId(), 0L));
             out.add(row);
         }
         return out;
@@ -239,13 +292,63 @@ public class OwnerStatsService {
                 .orElse(null);
     }
 
-    /** Grouped sums -> {"GHS": x, "NGN": y}; empty wallet set = empty map, never global totals. */
-    private Map<String, BigDecimal> moneyForWallets(TxKind kind, Set<UUID> wallets, Instant since) {
-        if (wallets == null || wallets.isEmpty()) return Map.of();
-        var rows = since == null
-                ? txRepo.sumByKindAndWalletIdInGrouped(kind, wallets)
-                : txRepo.sumByKindSinceAndWalletIdInGrouped(kind, since, wallets);
-        return moneyMap(rows);
+    // ─── v244: batched money helpers ─────────────────────────────────────────
+    // The old code ran moneyForWallets (1-2 queries) per SA / per admin.
+    // These run ONE query per (kind, window) for the WHOLE set, grouped by
+    // super admin (or by admin). The per-SA sums merge two halves: referred
+    // users' wallets + the admins' own wallets — exactly the wallet set
+    // HierarchyService.subtreeWalletIds builds. An admin's own sums count
+    // ONLY their referred users' wallets, never their own wallet.
+
+    private Map<UUID, Map<String, BigDecimal>> moneySumsBySuperAdmin(TxKind kind, Instant since,
+            Collection<UUID> saIds) {
+        Map<UUID, Map<String, BigDecimal>> out = new HashMap<>();
+        if (saIds == null || saIds.isEmpty()) return out;
+        for (Object[] row : txRepo.sumByKindSinceGroupedBySuperAdmin(UserRole.ADMIN, saIds, kind, since)) {
+            mergeMoneySum(out, (UUID) row[0], (String) row[1], (BigDecimal) row[2]);
+        }
+        for (Object[] row : txRepo.sumByKindSinceGroupedBySuperAdminOwn(UserRole.ADMIN, saIds, kind, since)) {
+            mergeMoneySum(out, (UUID) row[0], (String) row[1], (BigDecimal) row[2]);
+        }
+        return out;
+    }
+
+    private Map<UUID, Long> depositCountsBySuperAdmin(Collection<UUID> saIds) {
+        Map<UUID, Long> out = new HashMap<>();
+        if (saIds == null || saIds.isEmpty()) return out;
+        for (Object[] row : txRepo.countByKindGroupedBySuperAdmin(UserRole.ADMIN, saIds, TxKind.DEPOSIT)) {
+            out.merge((UUID) row[0], (Long) row[1], Long::sum);
+        }
+        for (Object[] row : txRepo.countByKindGroupedBySuperAdminOwn(UserRole.ADMIN, saIds, TxKind.DEPOSIT)) {
+            out.merge((UUID) row[0], (Long) row[1], Long::sum);
+        }
+        return out;
+    }
+
+    private Map<UUID, Map<String, BigDecimal>> moneySumsByAdmin(TxKind kind, Instant since,
+            Collection<UUID> adminIds) {
+        Map<UUID, Map<String, BigDecimal>> out = new HashMap<>();
+        if (adminIds == null || adminIds.isEmpty()) return out;
+        for (Object[] row : txRepo.sumByKindSinceGroupedByAdmin(adminIds, kind, since)) {
+            mergeMoneySum(out, (UUID) row[0], (String) row[1], (BigDecimal) row[2]);
+        }
+        return out;
+    }
+
+    private Map<UUID, Long> depositCountsByAdmin(Collection<UUID> adminIds) {
+        Map<UUID, Long> out = new HashMap<>();
+        if (adminIds == null || adminIds.isEmpty()) return out;
+        for (Object[] row : txRepo.countByKindGroupedByAdmin(adminIds, TxKind.DEPOSIT)) {
+            out.put((UUID) row[0], (Long) row[1]);
+        }
+        return out;
+    }
+
+    private void mergeMoneySum(Map<UUID, Map<String, BigDecimal>> out, UUID key, String currency,
+            BigDecimal total) {
+        if (key == null || currency == null) return;
+        out.computeIfAbsent(key, k -> new LinkedHashMap<>())
+                .merge(currency, total == null ? BigDecimal.ZERO : total, BigDecimal::add);
     }
 
     private Map<String, BigDecimal> moneyMap(List<TransactionRepository.CurrencySumProjection> rows) {

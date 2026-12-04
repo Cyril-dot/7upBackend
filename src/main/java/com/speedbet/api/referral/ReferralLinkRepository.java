@@ -32,6 +32,13 @@ public interface ReferralLinkRepository extends JpaRepository<ReferralLink, UUID
      * running one referral-links query per admin.
      */
     List<ReferralLink> findByAdminIdIn(Collection<UUID> adminIds);
+
+    /**
+     * v244: all links for a set of admins in ONE query, newest first — the
+     * same ordering as findByAdminId, so "first active link" picks the same
+     * link as the per-admin call did.
+     */
+    List<ReferralLink> findByAdminIdInOrderByCreatedAtDescIdDesc(Collection<UUID> adminIds);
     Optional<ReferralLink> findByCode(String code);
     Optional<ReferralLink> findByCodeAndActiveTrue(String code);
 

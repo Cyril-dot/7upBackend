@@ -12,6 +12,7 @@ import com.speedbet.api.user.UserService;
 import com.speedbet.api.user.UserStatus;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.ResponseEntity;
@@ -123,9 +124,13 @@ public class SiteOwnerController {
 
     @GetMapping("/super-admins")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> listSuperAdmins() {
-        var rows = userRepo.findAllByRole(UserRole.SUPER_ADMIN).stream()
-                .map(this::toRow)
-                .toList();
+        // v244: one bulk read for the counts — the old map(this::toRow) ran
+        // a query per SA per count.
+        var sas = userRepo.findAllByRole(UserRole.SUPER_ADMIN);
+        var saIds = sas.stream().map(User::getId).toList();
+        var adminCounts = hierarchy.adminCountsBySuperAdmin(saIds);
+        var userCounts = hierarchy.subtreeUserCountsBySuperAdmin(saIds);
+        var rows = sas.stream().map(sa -> toRow(sa, adminCounts, userCounts)).toList();
         return ResponseEntity.ok(ApiResponse.ok(rows));
     }
 
@@ -186,16 +191,23 @@ public class SiteOwnerController {
     // ─── Global dashboard ───────────────────────────────────────────────
 
     @GetMapping("/dashboard")
+    @Cacheable(value = "ownerStats", key = "'dashboard'")
     public ResponseEntity<ApiResponse<Map<String, Object>>> dashboard() {
+        // v244: the per-SA counts used to run one query per SA per count
+        // (10 + 3S + A queries) and the panel timed out on the slow host.
+        // Now: 1 SA list + 1 admin-count query + 1 user-count query.
         var sas = userRepo.findAllByRole(UserRole.SUPER_ADMIN);
+        var saIds = sas.stream().map(User::getId).toList();
+        var adminCounts = hierarchy.adminCountsBySuperAdmin(saIds);
+        var userCounts = hierarchy.subtreeUserCountsBySuperAdmin(saIds);
         var branches = sas.stream().map(sa -> {
             Map<String, Object> b = new LinkedHashMap<>();
             b.put("id", sa.getId());
             b.put("email", sa.getEmail());
             b.put("status", sa.getStatus().name());
             b.put("commissionRate", sa.getSuperAdminCommissionPercent());
-            b.put("adminCount", hierarchy.adminIdsOfSuperAdmin(sa.getId()).size());
-            b.put("userCount", hierarchy.subtreeUserCount(sa.getId()));
+            b.put("adminCount", adminCounts.getOrDefault(sa.getId(), 0L));
+            b.put("userCount", userCounts.getOrDefault(sa.getId(), 0L));
             return b;
         }).toList();
 
@@ -220,6 +232,14 @@ public class SiteOwnerController {
     }
 
     private Map<String, Object> toRow(User sa) {
+        // v244: single-SA callers go through the bulk helpers too (2 queries
+        // instead of one per admin in the subtree).
+        return toRow(sa,
+                hierarchy.adminCountsBySuperAdmin(List.of(sa.getId())),
+                hierarchy.subtreeUserCountsBySuperAdmin(List.of(sa.getId())));
+    }
+
+    private Map<String, Object> toRow(User sa, Map<UUID, Long> adminCounts, Map<UUID, Long> userCounts) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", sa.getId());
         row.put("email", sa.getEmail());
@@ -229,8 +249,8 @@ public class SiteOwnerController {
         row.put("country", sa.getCountry());
         row.put("status", sa.getStatus().name());
         row.put("commissionRate", sa.getSuperAdminCommissionPercent());
-        row.put("adminCount", hierarchy.adminIdsOfSuperAdmin(sa.getId()).size());
-        row.put("userCount", hierarchy.subtreeUserCount(sa.getId()));
+        row.put("adminCount", adminCounts.getOrDefault(sa.getId(), 0L));
+        row.put("userCount", userCounts.getOrDefault(sa.getId(), 0L));
         return row;
     }
 }

@@ -7,6 +7,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Set;
 
 @RestController
 @RequestMapping({
@@ -28,7 +29,7 @@ public class SuperAdminDepositController {
             return ResponseEntity.ok(ApiResponse.ok(depositService.getDaily(days)));
         }
         return ResponseEntity.ok(ApiResponse.ok(depositService.getDaily(days,
-                hierarchy.subtreeWalletIds(actor.getId()))));
+                hierarchy.subtreeWalletIdsBySuperAdmin(List.of(actor.getId())).getOrDefault(actor.getId(), Set.of()))));
     }
 
     @GetMapping("/weekly")
@@ -39,6 +40,6 @@ public class SuperAdminDepositController {
             return ResponseEntity.ok(ApiResponse.ok(depositService.getWeekly(weeks)));
         }
         return ResponseEntity.ok(ApiResponse.ok(depositService.getWeekly(weeks,
-                hierarchy.subtreeWalletIds(actor.getId()))));
+                hierarchy.subtreeWalletIdsBySuperAdmin(List.of(actor.getId())).getOrDefault(actor.getId(), Set.of()))));
     }
 }

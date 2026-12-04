@@ -83,6 +83,60 @@ public class HierarchyService {
         return subtreeUserIds(superAdminId).size();
     }
 
+    // ─── v244: batched counterparts ─────────────────────────────────────────
+    // The owner dashboards called the single-SA methods above once per SA
+    // (and the link lookup once per admin), so the dashboard ran 10 + 3S + A
+    // queries and timed out on the slow host. These run ONE query per count
+    // for the WHOLE SA set. Semantics are identical to the single-SA methods;
+    // a missing SA simply has no row, which callers read as 0 / empty.
+
+    /** Admin counts per super admin, ONE query for the whole set. */
+    public Map<UUID, Long> adminCountsBySuperAdmin(Collection<UUID> saIds) {
+        if (saIds == null || saIds.isEmpty()) return Map.of();
+        Map<UUID, Long> out = new HashMap<>();
+        for (Object[] row : userRepo.countByRoleAndCreatedByAdminIdIn(UserRole.ADMIN, saIds)) {
+            out.put((UUID) row[0], (Long) row[1]);
+        }
+        return out;
+    }
+
+    /** Subtree referred-user counts per super admin, ONE query for the whole set. */
+    public Map<UUID, Long> subtreeUserCountsBySuperAdmin(Collection<UUID> saIds) {
+        if (saIds == null || saIds.isEmpty()) return Map.of();
+        Map<UUID, Long> out = new HashMap<>();
+        for (Object[] row : referralRepo.countSubtreeUsersBySuperAdmin(UserRole.ADMIN, saIds)) {
+            out.put((UUID) row[0], (Long) row[1]);
+        }
+        return out;
+    }
+
+    /** Admins per super admin, ONE query for the whole set. */
+    public Map<UUID, List<User>> adminsBySuperAdmin(Collection<UUID> saIds) {
+        if (saIds == null || saIds.isEmpty()) return Map.of();
+        Map<UUID, List<User>> out = new HashMap<>();
+        for (User a : userRepo.findByRoleAndCreatedByAdminIdIn(UserRole.ADMIN, saIds)) {
+            out.computeIfAbsent(a.getCreatedByAdminId(), k -> new ArrayList<>()).add(a);
+        }
+        return out;
+    }
+
+    /**
+     * Subtree wallet ids per super admin, TWO queries for the whole set
+     * (referred users' wallets + admins' own wallets). Same semantics as
+     * subtreeWalletIds().
+     */
+    public Map<UUID, Set<UUID>> subtreeWalletIdsBySuperAdmin(Collection<UUID> saIds) {
+        if (saIds == null || saIds.isEmpty()) return Map.of();
+        Map<UUID, Set<UUID>> out = new HashMap<>();
+        for (Object[] row : walletRepo.findSubtreeWalletPairsBySuperAdmin(UserRole.ADMIN, saIds)) {
+            out.computeIfAbsent((UUID) row[0], k -> new HashSet<>()).add((UUID) row[1]);
+        }
+        for (Object[] row : walletRepo.findAdminWalletPairsBySuperAdmin(UserRole.ADMIN, saIds)) {
+            out.computeIfAbsent((UUID) row[0], k -> new HashSet<>()).add((UUID) row[1]);
+        }
+        return out;
+    }
+
     /** True when the admin was created by this super admin. */
     public boolean isAdminOf(UUID superAdminId, UUID adminId) {
         if (superAdminId == null || adminId == null) return false;
