@@ -8,11 +8,19 @@ import org.springframework.data.repository.query.Param;
 
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public interface BetRepository extends JpaRepository<Bet, UUID> {
 
     boolean existsByBookingCode(String bookingCode);
+
+    /**
+     * v245: idempotency lookup — the bet a user already placed with this key,
+     * if any. Used to return the existing bet on a retried Place Bet instead
+     * of staking (and debiting) twice.
+     */
+    Optional<Bet> findByUserIdAndIdempotencyKey(UUID userId, String idempotencyKey);
 
     Page<Bet> findByUserIdOrderByPlacedAtDesc(UUID userId, Pageable pageable);
 

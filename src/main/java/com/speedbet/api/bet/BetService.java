@@ -14,6 +14,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -45,7 +46,8 @@ public class BetService {
 
     public record PlaceRequest(
             UUID userId, BigDecimal stake, String currency,
-            List<SelectionRequest> selections, UUID bookingCodeUsedId
+            List<SelectionRequest> selections, UUID bookingCodeUsedId,
+            String idempotencyKey
     ) {}
 
     @Transactional
@@ -78,6 +80,17 @@ public class BetService {
             throw ApiException.badRequest("Stake is required");
         if (req.stake().compareTo(BigDecimal.ONE) < 0)
             throw ApiException.badRequest("Minimum stake is GHS 1.00");
+
+        // v245: idempotency — a retried Place Bet (double tap / timeout retry /
+        // network replay) replays the same key. If this user already placed a
+        // bet with this key, return it instead of debiting + staking twice.
+        if (req.idempotencyKey() != null && !req.idempotencyKey().isBlank()) {
+            var existing = betRepo.findByUserIdAndIdempotencyKey(req.userId(), req.idempotencyKey());
+            if (existing.isPresent()) {
+                log.info("placeBet — idempotent replay key={} — returning existing bet {}", req.idempotencyKey(), existing.get().getId());
+                return existing.get();
+            }
+        }
 
         // Resolve currency server-side from user's country — never trust the client value
         String currency = userRepo.findById(req.userId())
@@ -165,6 +178,7 @@ public class BetService {
                 .status(BetStatus.PENDING)
                 .bookingCodeUsedId(req.bookingCodeUsedId())
                 .bookingCode(generateUniqueBetCode())
+                .idempotencyKey(req.idempotencyKey())
                 .build();
         bet = betRepo.save(bet);
         log.info("placeBet — bet persisted id={}", bet.getId());
@@ -178,6 +192,18 @@ public class BetService {
 
         log.info("placeBet — COMPLETE betId={} status={}", bet.getId(), bet.getStatus());
         return bet;
+    }
+
+    /**
+     * v245: read-only lookup for the controller's concurrent-replay path — if
+     * two requests with the same idempotency key raced past the check above
+     * and the loser's insert hit the unique constraint, the controller calls
+     * this (outside the failed transaction) to return the bet the winner made.
+     */
+    @Transactional(readOnly = true)
+    public java.util.Optional<Bet> findExistingByIdempotencyKey(UUID userId, String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) return java.util.Optional.empty();
+        return betRepo.findByUserIdAndIdempotencyKey(userId, idempotencyKey);
     }
 
     /**
