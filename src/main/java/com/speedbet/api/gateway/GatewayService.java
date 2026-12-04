@@ -1364,6 +1364,14 @@ public class GatewayService {
 
     public Map<String, Object> branchLimitsForSa(UUID saId) {
         var row = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
+        return branchLimitsForRow(row);
+    }
+
+    /* v242: effective limits from ONE row read. branchSettingsForSa used to
+       issue a second findBySuperAdminId inside branchLimitsForSa, so "set"
+       and "effective" could in principle come from two different reads.
+       A single read keeps them consistent by construction. */
+    private Map<String, Object> branchLimitsForRow(BranchGatewaySetting row) {
         var out = new LinkedHashMap<String, Object>();
         out.put("ghMinDeposit", nz(row == null ? null : row.getGhMinDeposit(),
                 nz(platformMinDepositGh, new BigDecimal("50"))));
@@ -1390,7 +1398,7 @@ public class GatewayService {
         set.put("ngMinWithdrawal", row == null ? null : row.getNgMinWithdrawal());
         var out = new LinkedHashMap<String, Object>();
         out.put("set", set);
-        out.put("effective", branchLimitsForSa(saId));
+        out.put("effective", branchLimitsForRow(row));
         var defs = new LinkedHashMap<String, Object>();
         defs.put("ghMinDeposit", nz(platformMinDepositGh, new BigDecimal("50")));
         defs.put("ngMinDeposit", DEFAULT_NG_DEPOSIT);
@@ -1470,7 +1478,14 @@ public class GatewayService {
         }
         setting.setUpdatedBy(sa.getId());
         setting.setUpdatedAt(Instant.now());
-        var saved = settingRepo.save(setting);
+        /* v242: saveAndFlush, not save — the write must reach the database
+           before we build the "after" state. With plain save() the UPDATE
+           only flushes at commit, so the PUT response (and the "Saved."
+           confirmation) could describe values that never landed, and a
+           refresh would then show the old value. Flushing here makes a
+           persistence failure throw loudly inside this call instead of
+           silently reporting success. */
+        var saved = settingRepo.saveAndFlush(setting);
         var after = branchSettingsForSa(sa.getId());
         @SuppressWarnings("unchecked")
         var afterSet = (Map<String, Object>) after.get("set");
