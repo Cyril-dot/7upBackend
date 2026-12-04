@@ -64,6 +64,15 @@ public class Bet {
     @Column(name = "booking_code", unique = true, length = 12)
     private String bookingCode;
 
+    /**
+     * v245: client-generated idempotency key (one per slip placement). A retried
+     * Place Bet (double tap / timeout retry / network replay) replays the SAME
+     * key, and BetService returns the existing bet instead of staking twice.
+     * Nullable — bets placed before v245 have none. Unique per row.
+     */
+    @Column(name = "idempotency_key", length = 64, unique = true)
+    private String idempotencyKey;
+
     // ── Cashout fields ────────────────────────────────────────────────────
 
     /** Amount credited to the wallet when this bet was cashed out. Null if not cashed out. */

@@ -4,6 +4,7 @@ import com.speedbet.api.common.ApiResponse;
 import com.speedbet.api.common.PageResponse;
 import com.speedbet.api.user.User;
 import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataIntegrityViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.ResponseEntity;
@@ -56,9 +57,22 @@ public class BetController {
 
         try {
             var bet = betService.placeBet(new BetService.PlaceRequest(
-                    user.getId(), req.stake(), req.currency(), selections, req.bookingCodeUsedId()));
+                    user.getId(), req.stake(), req.currency(), selections, req.bookingCodeUsedId(), req.idempotencyKey()));
             log.info("  ✅ SUCCESS — betId={} status={}", bet.getId(), bet.getStatus());
             return ResponseEntity.ok(ApiResponse.ok(bet, "Bet placed successfully"));
+        } catch (DataIntegrityViolationException dup) {
+            // v245: concurrent replay of the same idempotency key — the other
+            // request's insert won the race and created the bet. Return it
+            // instead of erroring (the user already staked once; the money is
+            // safe — the loser's transaction rolled back, no second debit).
+            if (req.idempotencyKey() != null && !req.idempotencyKey().isBlank()) {
+                var existing = betService.findExistingByIdempotencyKey(user.getId(), req.idempotencyKey());
+                if (existing.isPresent()) {
+                    log.info("  ↩ idempotent replay — returning existing bet {}", existing.get().getId());
+                    return ResponseEntity.ok(ApiResponse.ok(existing.get(), "Bet placed successfully"));
+                }
+            }
+            throw dup;
         } catch (Exception e) {
             log.error("  ❌ FAILED — {}: {}", e.getClass().getSimpleName(), e.getMessage());
             throw e;
@@ -104,7 +118,8 @@ public class BetController {
             BigDecimal stake,
             String currency,
             List<SelectionDto> selections,
-            UUID bookingCodeUsedId
+            UUID bookingCodeUsedId,
+            String idempotencyKey
     ) {}
 
     public record SelectionDto(
