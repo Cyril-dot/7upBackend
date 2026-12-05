@@ -51,23 +51,33 @@ public class HierarchyService {
     /**
      * Every end-user inside a super admin's subtree: users attributed to a
      * referral link owned by one of the super admin's admins.
+     * v248: batched — ONE links query for ALL the SA's admins (was one
+     * findByAdminId per admin, so the SA Users tab ran 2 + N queries before
+     * the paged query even started and timed out on the slow host).
      */
     public Set<UUID> subtreeUserIds(UUID superAdminId) {
-        Set<UUID> adminIds = adminIdsOfSuperAdmin(superAdminId);
-        if (adminIds.isEmpty()) return Set.of();
-        List<UUID> linkIds = new ArrayList<>();
-        for (UUID adminId : adminIds) {
-            linkRepo.findByAdminId(adminId).forEach(l -> linkIds.add(l.getId()));
-        }
+        return subtreeUserIdsForAdmins(adminIdsOfSuperAdmin(superAdminId));
+    }
+
+    /** Same as subtreeUserIds, but reuses an already-fetched admin set. */
+    private Set<UUID> subtreeUserIdsForAdmins(Set<UUID> adminIds) {
+        if (adminIds == null || adminIds.isEmpty()) return Set.of();
+        List<UUID> linkIds = linkRepo.findByAdminIdIn(adminIds).stream()
+                .map(l -> l.getId()).toList();
         if (linkIds.isEmpty()) return Set.of();
         return referralRepo.findByLinkIdIn(linkIds).stream()
                 .map(r -> r.getUserId()).collect(Collectors.toSet());
     }
 
-    /** Everyone a super admin may see as a "user": subtree users + own admins. */
+    /**
+     * Everyone a super admin may see as a "user": subtree users + own admins.
+     * v248: the admin list is fetched ONCE and reused (was fetched again
+     * inside subtreeUserIds, so visibleUserIds ran 2 + N queries).
+     */
     public Set<UUID> visibleUserIds(UUID superAdminId) {
-        Set<UUID> ids = new HashSet<>(subtreeUserIds(superAdminId));
-        ids.addAll(adminIdsOfSuperAdmin(superAdminId));
+        Set<UUID> adminIds = adminIdsOfSuperAdmin(superAdminId);
+        Set<UUID> ids = new HashSet<>(subtreeUserIdsForAdmins(adminIds));
+        ids.addAll(adminIds);
         return ids;
     }
 
