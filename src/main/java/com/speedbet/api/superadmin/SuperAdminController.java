@@ -1,6 +1,7 @@
 package com.speedbet.api.superadmin;
 
-import com.speedbet.api.affiliate.AffiliateCommissionService;
+import com.speedbet.api.affiliate.AffiliateCommissionBalance;
+import com.speedbet.api.affiliate.AffiliateCommissionBalanceRepository;
 import com.speedbet.api.affiliate.AffiliateWithdrawalRequest;
 import com.speedbet.api.affiliate.AffiliateWithdrawalStatus;
 import com.speedbet.api.audit.AuditLog;
@@ -8,6 +9,7 @@ import com.speedbet.api.audit.AuditService;
 import com.speedbet.api.common.ApiException;
 import com.speedbet.api.common.ApiResponse;
 import com.speedbet.api.common.PageResponse;
+import com.speedbet.api.referral.ReferralLink;
 import com.speedbet.api.referral.ReferralLinkRepository;
 import com.speedbet.api.referral.ReferralService;
 import com.speedbet.api.user.User;
@@ -31,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping("/api/super-admin")
@@ -44,7 +47,7 @@ public class SuperAdminController {
     private final SuperAdminQueryService queryService;
     private final WalletService walletService;
     private final ReferralLinkRepository referralLinkRepo;
-    private final AffiliateCommissionService commissionService;
+    private final AffiliateCommissionBalanceRepository commissionRepo;
     private final ReferralService referralService;
     private final com.speedbet.api.user.HierarchyService hierarchy;
 
@@ -150,27 +153,43 @@ public class SuperAdminController {
     @GetMapping("/admins/with-commission")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> adminsWithCommission(
             @AuthenticationPrincipal User actor) {
-        var admins = userRepo.findAll().stream()
-                .filter(u -> u.getRole() == UserRole.ADMIN)
-                .filter(u -> isOwner(actor) || actor.getId().equals(u.getCreatedByAdminId()))
-                .map(u -> {
-                    var links = referralLinkRepo.findByAdminId(u.getId());
-                    var activeLink = links.stream().filter(l -> l.isActive()).findFirst()
-                            .orElse(links.stream().findFirst().orElse(null));
-                    var balance = commissionService.getOrCreate(u.getId());
-                    Map<String, Object> row = new java.util.LinkedHashMap<>();
-                    row.put("id", u.getId());
-                    row.put("email", u.getEmail());
-                    row.put("firstName", u.getFirstName());
-                    row.put("lastName", u.getLastName());
-                    row.put("commissionRate", activeLink != null ? activeLink.getCommissionPercent() : null);
-                    row.put("commissionBalance", balance.getBalance());
-                    row.put("totalEarned", balance.getTotalEarnedLifetime());
-                    row.put("totalPaidOut", balance.getTotalPaidOutLifetime());
-                    return row;
-                })
-                .toList();
-        return ResponseEntity.ok(ApiResponse.ok(admins));
+        // v248: batched — was userRepo.findAll() (the WHOLE users table) + one
+        // links query + one balance query PER admin, so the SA dashboard's
+        // parallel calls timed out for a big SA on the slow host. Now 3
+        // queries total. Same rows, same link pick (newest-first, first
+        // active else first), same zero balances for admins with no row —
+        // the only difference: a missing balance row is no longer CREATED
+        // as a side effect of this GET (payout flows still getOrCreate).
+        var admins = isOwner(actor)
+                ? userRepo.findAllByRole(UserRole.ADMIN)
+                : userRepo.findByRoleAndCreatedByAdminId(UserRole.ADMIN, actor.getId());
+        var adminIds = admins.stream().map(User::getId).toList();
+        var linksByAdmin = adminIds.isEmpty() ? Map.<UUID, List<ReferralLink>>of()
+                : referralLinkRepo.findByAdminIdInOrderByCreatedAtDescIdDesc(adminIds).stream()
+                        .collect(Collectors.groupingBy(ReferralLink::getAdminId));
+        // v247 lesson: duplicate balance rows exist in prod — tolerate them
+        // (first row wins) instead of Collectors.toMap, which throws.
+        var balances = adminIds.isEmpty() ? Map.<UUID, AffiliateCommissionBalance>of()
+                : commissionRepo.findByUserIdIn(adminIds).stream()
+                        .filter(b -> b.getUserId() != null)
+                        .collect(Collectors.toMap(AffiliateCommissionBalance::getUserId, b -> b, (a, b) -> a));
+        var rows = admins.stream().map(u -> {
+            var links = linksByAdmin.getOrDefault(u.getId(), List.of());
+            var activeLink = links.stream().filter(l -> l.isActive()).findFirst()
+                    .orElse(links.stream().findFirst().orElse(null));
+            var balance = balances.get(u.getId());
+            Map<String, Object> row = new java.util.LinkedHashMap<>();
+            row.put("id", u.getId());
+            row.put("email", u.getEmail());
+            row.put("firstName", u.getFirstName());
+            row.put("lastName", u.getLastName());
+            row.put("commissionRate", activeLink != null ? activeLink.getCommissionPercent() : null);
+            row.put("commissionBalance", balance == null ? BigDecimal.ZERO : balance.getBalance());
+            row.put("totalEarned", balance == null ? BigDecimal.ZERO : balance.getTotalEarnedLifetime());
+            row.put("totalPaidOut", balance == null ? BigDecimal.ZERO : balance.getTotalPaidOutLifetime());
+            return row;
+        }).toList();
+        return ResponseEntity.ok(ApiResponse.ok(rows));
     }
 
     // ══════════════════════════════════════════════════════════════════════════
