@@ -1,5 +1,6 @@
 package com.speedbet.api.superadmin;
 
+import com.speedbet.api.affiliate.AffiliateCommissionBalance;
 import com.speedbet.api.affiliate.AffiliateCommissionBalanceRepository;
 import com.speedbet.api.gateway.GatewayRequestRepository;
 import com.speedbet.api.referral.ReferralLinkRepository;
@@ -125,11 +126,12 @@ public class OwnerStatsService {
             long userCount = userCounts.getOrDefault(sa.getId(), 0L);
             long depCount = depCounts.getOrDefault(sa.getId(), 0L);
             if (biggestByUsers == null || userCount > (long) biggestByUsers.get("userCount")) {
-                biggestByUsers = Map.of("id", (Object) sa.getId(), "email", (Object) sa.getEmail(),
+                // v247: Map.of throws NPE on a null email — guard it.
+                biggestByUsers = Map.of("id", (Object) sa.getId(), "email", (Object) (sa.getEmail() == null ? "" : sa.getEmail()),
                         "userCount", (Object) userCount);
             }
             if (biggestByDeposits == null || depCount > (long) biggestByDeposits.get("depositCount")) {
-                biggestByDeposits = Map.of("id", (Object) sa.getId(), "email", (Object) sa.getEmail(),
+                biggestByDeposits = Map.of("id", (Object) sa.getId(), "email", (Object) (sa.getEmail() == null ? "" : sa.getEmail()),
                         "depositCount", (Object) depCount);
             }
         }
@@ -153,8 +155,8 @@ public class OwnerStatsService {
         var saIds = sas.stream().map(User::getId).toList();
         var adminsBySa = hierarchy.adminsBySuperAdmin(saIds);
         var userCounts = hierarchy.subtreeUserCountsBySuperAdmin(saIds);
-        var balances = commissionRepo.findByUserIdIn(saIds).stream()
-                .collect(Collectors.toMap(b -> b.getUserId(), b -> b));
+        // v247: tolerant map, not Collectors.toMap — see balancesByUserId.
+        var balances = balancesByUserId(saIds);
         var depToday = moneySumsBySuperAdmin(TxKind.DEPOSIT, today, saIds);
         var dep30 = moneySumsBySuperAdmin(TxKind.DEPOSIT, last30, saIds);
         var depAll = moneySumsBySuperAdmin(TxKind.DEPOSIT, null, saIds);
@@ -176,12 +178,15 @@ public class OwnerStatsService {
             row.put("depositsAllTime", depAll.getOrDefault(sa.getId(), Map.of()));
             row.put("withdrawalsAllTime", wdAll.getOrDefault(sa.getId(), Map.of()));
             row.put("depositCount", depCounts.getOrDefault(sa.getId(), 0L));
+            // v247: Map.of throws NPE on ANY null value — a legacy admin row
+            // with a null email/status used to 500 the whole list. Guarded
+            // like first/last name already are.
             row.put("admins", admins.stream().map(a -> Map.of(
                     "id", (Object) a.getId(),
-                    "email", (Object) a.getEmail(),
+                    "email", (Object) (a.getEmail() == null ? "" : a.getEmail()),
                     "firstName", (Object) (a.getFirstName() == null ? "" : a.getFirstName()),
                     "lastName", (Object) (a.getLastName() == null ? "" : a.getLastName()),
-                    "status", (Object) a.getStatus().name())).toList());
+                    "status", (Object) (a.getStatus() == null ? "UNKNOWN" : a.getStatus().name()))).toList());
             out.add(row);
         }
         return out;
@@ -215,8 +220,8 @@ public class OwnerStatsService {
             }
             referredUserIdsByAdmin.put(admin.getId(), uids);
         }
-        var balances = commissionRepo.findByUserIdIn(adminIds).stream()
-                .collect(Collectors.toMap(b -> b.getUserId(), b -> b));
+        // v247: tolerant map, not Collectors.toMap — see balancesByUserId.
+        var balances = balancesByUserId(adminIds);
         var saById = userRepo.findAllByRole(UserRole.SUPER_ADMIN).stream()
                 .collect(Collectors.toMap(User::getId, u -> u));
         var depToday = moneySumsByAdmin(TxKind.DEPOSIT, today, adminIds);
@@ -287,7 +292,8 @@ public class OwnerStatsService {
         return users.stream()
                 .filter(u -> u.getCreatedAt() != null)
                 .max(java.util.Comparator.comparing(User::getCreatedAt))
-                .map(u -> Map.<String, Object>of("id", u.getId(), "email", u.getEmail(),
+                // v247: Map.of throws NPE on a null email — guard it.
+                .map(u -> Map.<String, Object>of("id", u.getId(), "email", u.getEmail() == null ? "" : u.getEmail(),
                         "createdAt", u.getCreatedAt().toString()))
                 .orElse(null);
     }
@@ -349,6 +355,32 @@ public class OwnerStatsService {
         if (key == null || currency == null) return;
         out.computeIfAbsent(key, k -> new LinkedHashMap<>())
                 .merge(currency, total == null ? BigDecimal.ZERO : total, BigDecimal::add);
+    }
+
+    /**
+     * v247: commission balances keyed by user, built WITHOUT Collectors.toMap.
+     * The affiliate_commission_balances table predates the entity's unique
+     * constraint on user_id (legacy rows exist without it — see
+     * CommissionBalanceNullSync, which already repairs legacy NULL money
+     * columns in the same table), and AffiliateCommissionService.getOrCreate
+     * creates a row without a lock, so duplicate rows for one user are
+     * possible in production. Collectors.toMap throws IllegalStateException
+     * ("Duplicate key") on the first duplicate and 500s the whole endpoint
+     * — that is what took down /stats/super-admins and /stats/admins after
+     * v244 switched both lists to the batched findByUserIdIn + toMap.
+     * putIfAbsent keeps the first row and the lists load; null keys are
+     * skipped. Behaviour is identical when the data is clean (one row per
+     * user). The duplicate-creation race itself is flagged as a follow-up —
+     * it needs a dedupe + constraint migration, not a read-side change.
+     */
+    private Map<UUID, AffiliateCommissionBalance> balancesByUserId(Collection<UUID> userIds) {
+        Map<UUID, AffiliateCommissionBalance> out = new HashMap<>();
+        if (userIds == null || userIds.isEmpty()) return out;
+        for (var b : commissionRepo.findByUserIdIn(userIds)) {
+            if (b.getUserId() == null) continue;
+            out.putIfAbsent(b.getUserId(), b);
+        }
+        return out;
     }
 
     private Map<String, BigDecimal> moneyMap(List<TransactionRepository.CurrencySumProjection> rows) {

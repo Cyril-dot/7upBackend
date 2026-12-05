@@ -138,11 +138,13 @@ public class SiteOwnerController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> getSuperAdmin(@PathVariable UUID id) {
         var sa = requireSuperAdmin(id);
         var row = toRow(sa);
+        // v247: Map.of throws NPE on ANY null value — a legacy admin row
+        // with a null email/status used to 500 this detail. Guarded.
         row.put("admins", hierarchy.adminsOfSuperAdmin(id).stream()
                 .map(a -> Map.of(
                         "id", (Object) a.getId(),
-                        "email", (Object) a.getEmail(),
-                        "status", (Object) a.getStatus().name()))
+                        "email", (Object) (a.getEmail() == null ? "" : a.getEmail()),
+                        "status", (Object) (a.getStatus() == null ? "UNKNOWN" : a.getStatus().name())))
                 .toList());
         return ResponseEntity.ok(ApiResponse.ok(row));
     }
