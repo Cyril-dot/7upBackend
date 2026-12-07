@@ -8,6 +8,7 @@ import com.speedbet.api.odds.Odds;
 import com.speedbet.api.sportsdata.EspnFootballDataService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -108,6 +109,11 @@ public class MatchController {
     // PUBLIC — STANDARD MATCH BUCKETS
     // ══════════════════════════════════════════════════════════════════════
 
+    /* v250: cached 10s ("liveScores" cache, existed but unused) — this
+       endpoint is hit ~15x per 3s at peak by the 5s live tick in every
+       open browser, and the response is public and identical for
+       everyone. A 10s staleness on live scores is imperceptible. */
+    @Cacheable(value = "liveScores", key = "'live'")
     @GetMapping("/api/public/football/matches/live")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> publicFootballLive() {
         List<Match> live = matchService.getLiveMatches();

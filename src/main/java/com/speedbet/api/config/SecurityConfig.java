@@ -170,6 +170,10 @@ public class SecurityConfig {
                         //       is verified internally via HMAC signature over the raw body
                         //       (see CediLinkController.verifySignature). Signature auth is why
                         //       this path is permitAll: CediLink's servers have no JWT.
+                        //       It ALSO covers /api/webhooks/telegram/{superAdminId} — the
+                        //       per-SA support-bot webhook (v251); its identity is proven
+                        //       internally via the X-Telegram-Bot-Api-Secret-Token header
+                        //       (see SupportTelegramService.handleUpdate).
                         .requestMatchers(HttpMethod.GET,  "/api/tip/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/webhooks/**").permitAll()
                         // ── Booking ───────────────────────────────────────────────────────
