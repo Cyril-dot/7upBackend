@@ -12,7 +12,6 @@ import org.springframework.cache.annotation.Cacheable;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.*;
-import java.util.stream.Collectors;
 
 @Slf4j
 @RestController
@@ -22,6 +21,7 @@ public class AdminMatchPublicController {
 
     private final MatchRepository matchRepo;
     private final OddsRepository  oddsRepo;
+    private final AdminMatchOddsService oddsService;
 
     /* v243: cached 15s (see CacheConfig adminMatches) — this list is fetched
        on every home-page load and every 5s live tick. */
@@ -56,6 +56,44 @@ public class AdminMatchPublicController {
         return ResponseEntity.ok(ApiResponse.ok(matches));
     }
 
+    /* v250: batch odds for the 5s live tick — ONE call per refresh instead
+       of one /odds/all per live match (~26 calls per tick at peak, each
+       two DB queries, uncached). Each ID goes through the per-match
+       "odds" cache (15s TTL) in AdminMatchOddsService. Unknown / bad /
+       non-admin IDs are skipped silently — same as the old per-match
+       behaviour, where a failed fetch drops that match. Cap 100; the
+       tick never sends more than ~30. Placed before the /{id} mappings:
+       /odds/batch is a distinct 2-segment path (/{id} is 1 segment),
+       so there is no route conflict — Spring prefers the literal. */
+    @GetMapping("/odds/batch")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> adminMatchOddsBatch(
+            @RequestParam(required = false) String ids) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        int asked = 0;
+        if (ids != null && !ids.isBlank()) {
+            for (String raw : ids.split(",")) {
+                if (asked >= 100) break;
+                String s = raw == null ? "" : raw.trim();
+                if (s.isEmpty()) continue;
+                UUID id;
+                try {
+                    id = UUID.fromString(s);
+                } catch (IllegalArgumentException e) {
+                    continue;
+                }
+                asked++;
+                try {
+                    out.put(s, oddsService.groupedOdds(id));
+                } catch (RuntimeException e) {
+                    // skip unknown / non-admin IDs silently (no log per skip:
+                    // this endpoint is hit every 5s)
+                }
+            }
+        }
+        log.info("GET /api/public/admin-matches/odds/batch — {} asked, {} returned", asked, out.size());
+        return ResponseEntity.ok(ApiResponse.ok(out));
+    }
+
     @GetMapping("/{id}")
     public ResponseEntity<ApiResponse<Match>> adminMatchById(@PathVariable UUID id) {
         Match match = matchRepo.findById(id)
@@ -76,24 +114,9 @@ public class AdminMatchPublicController {
 
     @GetMapping("/{id}/odds/all")
     public ResponseEntity<ApiResponse<Map<String, Object>>> adminMatchOddsAll(@PathVariable UUID id) {
-        ensureAdminMatch(id);
-
-        List<Odds> all = oddsRepo.findByMatchId(id);
-        log.info("GET /api/public/admin-matches/{}/odds/all — {} total rows from DB", id, all.size());
-
-        Map<String, List<Map<String, Object>>> grouped = all.stream()
-                .collect(Collectors.groupingBy(
-                        Odds::getMarket,
-                        Collectors.mapping(AdminMatchPublicController::oddsToMap, Collectors.toList())
-                ));
-
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("match_result",   grouped.getOrDefault("1X2",           List.of()));
-        result.put("half_time",      grouped.getOrDefault("half_time",      List.of()));
-        result.put("asian_handicap", grouped.getOrDefault("asian_handicap", List.of()));
-        result.put("correct_score",  grouped.getOrDefault("correct_score",  List.of()));
-
-        return ResponseEntity.ok(ApiResponse.ok(result));
+        // v250: same response shape, now served through the cached service
+        // ("odds" cache, 15s TTL) instead of two raw DB queries per call.
+        return ResponseEntity.ok(ApiResponse.ok(oddsService.groupedOdds(id)));
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────
@@ -102,17 +125,5 @@ public class AdminMatchPublicController {
         matchRepo.findById(id)
                 .filter(m -> m.getSource() == MatchSource.ADMIN_CREATED)
                 .orElseThrow(() -> new ApiException("Match not found: " + id, HttpStatus.NOT_FOUND));
-    }
-
-    private static Map<String, Object> oddsToMap(Odds o) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("bookmaker",  "SpeedBet");
-        m.put("market",     o.getMarket());
-        m.put("selection",  o.getSelection());
-        m.put("odd",        o.getValue() != null ? o.getValue().toPlainString() : null);
-        if (o.getHandicap() != null) {
-            m.put("handicap", o.getHandicap().toPlainString());
-        }
-        return m;
     }
 }
