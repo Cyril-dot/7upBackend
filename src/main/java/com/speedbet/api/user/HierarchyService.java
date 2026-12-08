@@ -2,6 +2,7 @@ package com.speedbet.api.user;
 
 import com.speedbet.api.referral.ReferralLinkRepository;
 import com.speedbet.api.referral.ReferralRepository;
+import com.speedbet.api.superadmin.CountryUtils;
 import com.speedbet.api.wallet.WalletRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -118,6 +119,60 @@ public class HierarchyService {
             out.put((UUID) row[0], (Long) row[1]);
         }
         return out;
+    }
+
+    // ─── v253: country-filtered counterparts ───────────────────────────────
+    // Same ONE-query-per-count batching as the v244 helpers above, but the
+    // queries group by the raw country column as well; the bucket is summed
+    // here in Java via CountryUtils.normalize because the DB cannot
+    // normalise the free-text country column ("Ghana" / "GH" / "233" are
+    // all the same bucket). A null/blank country normalises to UNKNOWN and
+    // is never counted for GH or NG. Missing (SA, country) pair = 0.
+
+    /** Subtree referred-user counts per super admin, ONLY users of the given country (GH/NG). */
+    public Map<UUID, Long> subtreeUserCountsBySuperAdmin(Collection<UUID> saIds, String country) {
+        if (saIds == null || saIds.isEmpty()) return Map.of();
+        Map<UUID, Long> out = new HashMap<>();
+        for (Object[] row : referralRepo.countSubtreeUsersBySuperAdminGroupedByCountry(UserRole.ADMIN, saIds)) {
+            if (country.equals(CountryUtils.normalize((String) row[1]))) {
+                out.merge((UUID) row[0], (Long) row[2], Long::sum);
+            }
+        }
+        return out;
+    }
+
+    /** Admin counts per super admin, ONLY admins of the given country (GH/NG). */
+    public Map<UUID, Long> adminCountsBySuperAdmin(Collection<UUID> saIds, String country) {
+        if (saIds == null || saIds.isEmpty()) return Map.of();
+        Map<UUID, Long> out = new HashMap<>();
+        for (Object[] row : userRepo.countByRoleAndCreatedByAdminIdInGroupedByCountry(UserRole.ADMIN, saIds)) {
+            if (country.equals(CountryUtils.normalize((String) row[1]))) {
+                out.merge((UUID) row[0], (Long) row[2], Long::sum);
+            }
+        }
+        return out;
+    }
+
+    /** Platform-wide user count, ONLY users of the given country (GH/NG). Site-owner branch of /metrics. */
+    public long countUsersByCountry(String country) {
+        long total = 0;
+        for (Object[] row : userRepo.countAllGroupedByCountry()) {
+            if (country.equals(CountryUtils.normalize((String) row[0]))) {
+                total += (Long) row[1];
+            }
+        }
+        return total;
+    }
+
+    /** Platform-wide admin count, ONLY admins of the given country (GH/NG). Site-owner branch of /metrics. */
+    public long countAdminsByCountry(String country) {
+        long total = 0;
+        for (Object[] row : userRepo.countByRoleGroupedByCountry(UserRole.ADMIN)) {
+            if (country.equals(CountryUtils.normalize((String) row[0]))) {
+                total += (Long) row[1];
+            }
+        }
+        return total;
     }
 
     /** Admins per super admin, ONE query for the whole set. */

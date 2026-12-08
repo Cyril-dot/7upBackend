@@ -49,12 +49,22 @@ public class SuperAdminCommissionController {
      * Daily commission and referred-deposit detail. If adminId is supplied,
      * the response contains only that admin; otherwise it contains all admins.
      * Date is UTC and defaults to today.
+     *
+     * v253: optional ?country=GH|NG — returns only rows for that country.
+     * Country source is the row's own commissionCurrency (NGN → NG,
+     * GHS → GH), NOT the admin's country: a daily row is already split per
+     * (admin, currency) and its amounts ARE denominated in that currency —
+     * e.g. a GH admin with Nigerian depositors emits an NGN row whose money
+     * is Nigerian, so filtering by the admin's country would misfile it.
+     * CountryUtils.fromCurrency does the mapping; a row whose currency
+     * cannot be mapped is dropped when a filter is active.
      */
     @GetMapping("/daily")
     public ResponseEntity<ApiResponse<List<SuperAdminCommissionOperationsDtos.DailyAdminCommissionDto>>> daily(
             @org.springframework.security.core.annotation.AuthenticationPrincipal com.speedbet.api.user.User actor,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
-            @RequestParam(required = false) UUID adminId) {
+            @RequestParam(required = false) UUID adminId,
+            @RequestParam(required = false) String country) {
         if (adminId != null) requireAdminOf(actor, adminId);
         // v228: scope BEFORE the service runs. The old code computed the
         // daily rows for every platform admin (3 queries each) and only
@@ -64,7 +74,27 @@ public class SuperAdminCommissionController {
         Set<UUID> allowed = (!isOwner(actor) && adminId == null)
                 ? hierarchy.adminIdsOfSuperAdmin(actor.getId()) : null;
         var rows = operationsService.daily(date, adminId, allowed);
+        String bucket = requireCountryBucket(country);
+        if (bucket != null) {
+            rows = rows.stream()
+                    .filter(r -> bucket.equals(CountryUtils.fromCurrency(r.commissionCurrency())))
+                    .toList();
+        }
         return ResponseEntity.ok(ApiResponse.ok(rows));
+    }
+
+    /**
+     * v253: normalises an optional ?country=… param to a GH/NG bucket.
+     * Null (param absent) means "no filter". Anything that does not
+     * normalise to GH or NG is a 400 — the dashboard only ever sends GH/NG.
+     */
+    private static String requireCountryBucket(String country) {
+        if (country == null || country.isBlank()) return null;
+        String bucket = CountryUtils.normalize(country);
+        if (!CountryUtils.GH.equals(bucket) && !CountryUtils.NG.equals(bucket)) {
+            throw com.speedbet.api.common.ApiException.badRequest("country must be GH or NG");
+        }
+        return bucket;
     }
 
     @GetMapping("/daily/{adminId}")

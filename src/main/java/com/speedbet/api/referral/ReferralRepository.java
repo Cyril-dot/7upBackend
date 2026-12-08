@@ -37,6 +37,24 @@ public interface ReferralRepository extends JpaRepository<Referral, UUID> {
     List<Object[]> countSubtreeUsersBySuperAdmin(@Param("role") UserRole role,
             @Param("saIds") Collection<UUID> saIds);
 
+    /**
+     * v253: (superAdminId, referredUserRawCountry, distinctUserCount) in ONE
+     * query — the country-filtered counterpart of
+     * countSubtreeUsersBySuperAdmin. Same joins and semantics (ALL links,
+     * active or not), plus a join to the referred user so the caller's
+     * country can be grouped. Callers normalise the raw country with
+     * CountryUtils.normalize and sum the matching bucket.
+     */
+    @Query("""
+        SELECT a.createdByAdminId, u.country, COUNT(DISTINCT r.userId)
+        FROM Referral r, ReferralLink l, com.speedbet.api.user.User a, com.speedbet.api.user.User u
+        WHERE r.linkId = l.id AND l.adminId = a.id AND r.userId = u.id
+          AND a.role = :role AND a.createdByAdminId IN :saIds
+        GROUP BY a.createdByAdminId, u.country
+        """)
+    List<Object[]> countSubtreeUsersBySuperAdminGroupedByCountry(@Param("role") UserRole role,
+            @Param("saIds") Collection<UUID> saIds);
+
     @Query("SELECT r FROM Referral r WHERE r.linkId IN " +
             "(SELECT l.id FROM ReferralLink l WHERE l.adminId = :adminId)")
     List<Referral> findByAdminId(@Param("adminId") UUID adminId);
