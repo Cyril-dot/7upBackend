@@ -107,6 +107,7 @@ public class SiteOwnerGatewayController {
         var out = new LinkedHashMap<String, Object>();
         out.put("cediLinkKeys", gatewayService.platformCediLinkKeyStatus());
         out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
+        out.put("payMultiKeys", gatewayService.platformPayMultiKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
@@ -172,6 +173,38 @@ public class SiteOwnerGatewayController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformDuoSendKeys(
             @AuthenticationPrincipal User owner) {
         return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformDuoSendKeys(owner)));
+    }
+
+    /**
+     * Site-owner write of the PLATFORM (general) PayMultiGateway secret
+     * key + webhook secret. Body: {"secretKey": "sk_live_...",
+     * "webhookSecret": "whsec_..."} to set, or {"clear": true} to
+     * remove them and go back to the env keys. These are the keys used
+     * when a branch has NOT set its own — the general keys for the
+     * whole platform, set from the app with no server access needed.
+     * ONE key pair serves both countries (the key decides test/live).
+     */
+    @PutMapping("/platform-keys/paymulti")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformPayMultiKey(
+            @AuthenticationPrincipal User owner,
+            @RequestBody Map<String, Object> req) {
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        String secretKey = req.get("secretKey") == null ? null : String.valueOf(req.get("secretKey"));
+        String webhookSecret = req.get("webhookSecret") == null ? null : String.valueOf(req.get("webhookSecret"));
+        return ResponseEntity.ok(ApiResponse.ok(
+                gatewayService.setPlatformPayMultiKey(owner, secretKey, webhookSecret, clear),
+                clear ? "Platform PayMultiGateway keys removed — deposits now use the env keys."
+                        : "Platform PayMultiGateway keys saved."));
+    }
+
+    /**
+     * Decrypted platform PayMultiGateway keys for the eye toggle in the
+     * owner panel. Site-owner only, audit-logged in the service.
+     */
+    @GetMapping("/platform-keys/paymulti/reveal")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformPayMultiKeys(
+            @AuthenticationPrincipal User owner) {
+        return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformPayMultiKeys(owner)));
     }
 
 }

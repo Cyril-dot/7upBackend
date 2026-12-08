@@ -35,6 +35,12 @@ public final class CurrencyResolver {
      */
     public static String forCountry(String countryCode) {
         if (countryCode == null || countryCode.isBlank()) return DEFAULT_CURRENCY;
-        return COUNTRY_TO_CURRENCY.getOrDefault(countryCode.toUpperCase(), DEFAULT_CURRENCY);
+        String c = countryCode.trim().toUpperCase();
+        // User.country is free text ("GH", "Ghana", "233", "NG", "Nigeria",
+        // "234", ...) — match the spellings, not just the ISO code, or a
+        // Nigerian user silently resolves to GHS.
+        if (c.equals("GH") || c.equals("GHA") || c.equals("233") || c.startsWith("GHANA")) return "GHS";
+        if (c.equals("NG") || c.equals("NGA") || c.equals("234") || c.startsWith("NIGERIA")) return "NGN";
+        return COUNTRY_TO_CURRENCY.getOrDefault(c, DEFAULT_CURRENCY);
     }
 }

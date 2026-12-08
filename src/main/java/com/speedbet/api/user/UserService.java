@@ -1,5 +1,6 @@
 package com.speedbet.api.user;
 
+import com.speedbet.api.bet.CurrencyResolver;
 import com.speedbet.api.common.ApiException;
 import com.speedbet.api.referral.ReferralService;
 import com.speedbet.api.wallet.TxKind;
@@ -95,7 +96,12 @@ public class UserService implements UserDetailsService {
 
         walletRepo.save(Wallet.builder()
                 .userId(user.getId())
-                .currency("GHS")
+                // v252: the wallet carries the user's own currency — a
+                // Nigerian user gets an NGN wallet, so the owner daily
+                // deposit series (grouped by wallet currency) and every
+                // per-currency total split GH₵ and ₦ instead of lumping
+                // every deposit under GHS.
+                .currency(CurrencyResolver.forCountry(country))
                 .balance(BigDecimal.ZERO)
                 .build());
         log.info("register: wallet created for userId='{}'", user.getId());
@@ -136,7 +142,7 @@ public class UserService implements UserDetailsService {
 
         walletRepo.save(Wallet.builder()
                 .userId(user.getId())
-                .currency("GHS")
+                .currency(CurrencyResolver.forCountry(user.getCountry()))
                 .balance(BigDecimal.ZERO)
                 .build());
         log.info("createAdmin: wallet created for adminId='{}'", user.getId());
@@ -208,7 +214,7 @@ public class UserService implements UserDetailsService {
 
         walletRepo.save(Wallet.builder()
                 .userId(user.getId())
-                .currency("GHS")
+                .currency(CurrencyResolver.forCountry(user.getCountry()))
                 .balance(BigDecimal.ZERO)
                 .build());
         log.info("createAdminWithCommissionRate: wallet created for adminId='{}'", user.getId());
@@ -268,7 +274,7 @@ public class UserService implements UserDetailsService {
 
         walletRepo.save(Wallet.builder()
                 .userId(user.getId())
-                .currency("GHS")
+                .currency(CurrencyResolver.forCountry(user.getCountry()))
                 .balance(BigDecimal.ZERO)
                 .build());
 
