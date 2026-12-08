@@ -62,8 +62,8 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "CEDILINK", "DUOSEND");
-    public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "CEDILINK", "DUOSEND", "PAYMULTI");
+    public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE", "PAYMULTI");
 
     private final BranchGatewaySettingRepository settingRepo;
     private final PlatformGatewayKeyRepository platformKeyRepo;
@@ -94,14 +94,14 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, CEDILINK, DUOSEND.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, CEDILINK, DUOSEND, PAYMULTI.");
         return v;
     }
 
     private String requireNg(String ng) {
         if (ng == null || ng.isBlank()) throw ApiException.badRequest("A Nigeria gateway is required.");
         var v = ng.trim().toUpperCase();
-        if (!ALLOWED_NG.contains(v)) throw ApiException.badRequest("Nigeria gateway must be one of: GMP, KORAPAY, MANUAL, FLUTTERWAVE.");
+        if (!ALLOWED_NG.contains(v)) throw ApiException.badRequest("Nigeria gateway must be one of: GMP, KORAPAY, MANUAL, FLUTTERWAVE, PAYMULTI.");
         return v;
     }
 
@@ -1171,6 +1171,275 @@ public class GatewayService {
         return out;
     }
 
+    // ─── PayMultiGateway keys (v252) — mirrors the DuoSend block above ────────
+    // ONE key pair serves BOTH countries (the key decides test/live:
+    // sk_test_ / sk_live_). Branch secret key + webhook secret,
+    // both-or-neither; platform keys the same, set by the site owner.
+    // Resolution order everywhere: branch -> platform DB -> env.
+
+    /** Masked branch PayMultiGateway key status only — the values are never returned. */
+    public Map<String, Object> payMultiKeyStatus(UUID saId) {
+        var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
+        boolean keySet = setting != null
+                && setting.getPaymultiSecretKey() != null
+                && !setting.getPaymultiSecretKey().isBlank();
+        boolean whSet = setting != null
+                && setting.getPaymultiWebhookSecret() != null
+                && !setting.getPaymultiWebhookSecret().isBlank();
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", keySet);
+        out.put("secretKeyLast4", keySet ? setting.getPaymultiSecretKeyLast4() : null);
+        out.put("webhookSecretSet", whSet);
+        out.put("webhookSecretLast4", whSet ? setting.getPaymultiWebhookSecretLast4() : null);
+        return out;
+    }
+
+    /**
+     * Decrypted branch PayMultiGateway keys for the eye toggle in the SA Gateways
+     * tab. Super-admin only, own branch. Audit-logged (set/unset + last4
+     * only — the values are returned to the caller and never logged).
+     */
+    public Map<String, Object> revealPayMultiKeys(User sa) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can view their branch PayMultiGateway keys.");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId()).orElse(null);
+        var status = payMultiKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "REVEAL_PAYMULTI_KEYS", "branch_gateway_settings",
+                setting == null ? null : setting.getId(),
+                Map.of("secretKeySet", status.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(status.get("secretKeyLast4")),
+                        "webhookSecretSet", status.get("webhookSecretSet")),
+                Map.of(), null);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKey", branchPayMultiSecretKey(sa.getId()).orElse(null));
+        out.put("webhookSecret", branchPayMultiWebhookSecret(sa.getId()).orElse(null));
+        return out;
+    }
+
+    /**
+     * Direct super-admin write of their OWN PayMultiGateway credentials for Ghana
+     * deposits on their branch. Blank fields keep their current value;
+     * clear=true wipes both halves back to the platform keys. Values are
+     * encrypted before storage; audit logs carry only set/unset + last4,
+     * never a value. PayMultiGateway needs BOTH halves: the secret key (Bearer
+     * auth) creates intents, and the webhook secret verifies settlement
+     * webhooks (HMAC) — a key without its webhook secret creates payments
+     * that can never settle by webhook, so both-or-neither like CediLink.
+     */
+    @Transactional
+    public Map<String, Object> setPayMultiKeys(User sa, String secretKey, String webhookSecret, boolean clear) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can set PayMultiGateway credentials for their branch.");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId())
+                .orElseGet(() -> BranchGatewaySetting.builder()
+                        .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
+        var before = payMultiKeyStatus(sa.getId());
+        if (clear) {
+            setting.setPaymultiSecretKey(null);
+            setting.setPaymultiSecretKeyLast4(null);
+            setting.setPaymultiWebhookSecret(null);
+            setting.setPaymultiWebhookSecretLast4(null);
+        } else {
+            String ks = requireKeySecret();
+            boolean touched = false;
+            if (secretKey != null && !secretKey.isBlank()) {
+                String v = secretKey.trim();
+                try {
+                    setting.setPaymultiSecretKey(GatewaySecretCrypto.encrypt(v, ks));
+                } catch (Exception e) {
+                    throw ApiException.badRequest("Could not store the secret key.");
+                }
+                setting.setPaymultiSecretKeyLast4(v.length() <= 4 ? v : v.substring(v.length() - 4));
+                touched = true;
+            }
+            if (webhookSecret != null && !webhookSecret.isBlank()) {
+                String v = webhookSecret.trim();
+                try {
+                    setting.setPaymultiWebhookSecret(GatewaySecretCrypto.encrypt(v, ks));
+                } catch (Exception e) {
+                    throw ApiException.badRequest("Could not store the webhook secret.");
+                }
+                setting.setPaymultiWebhookSecretLast4(v.length() <= 4 ? v : v.substring(v.length() - 4));
+                touched = true;
+            }
+            if (!touched) {
+                throw ApiException.badRequest("Enter a secret key, a webhook secret, or use Remove to go back to the platform keys.");
+            }
+        }
+        boolean finalKey = setting.getPaymultiSecretKey() != null && !setting.getPaymultiSecretKey().isBlank();
+        boolean finalWh = setting.getPaymultiWebhookSecret() != null && !setting.getPaymultiWebhookSecret().isBlank();
+        if (finalKey != finalWh) {
+            throw ApiException.badRequest("Save both the secret key and the webhook secret together — a key without its webhook secret creates payments that can never settle by webhook.");
+        }
+        setting.setUpdatedBy(sa.getId());
+        setting.setUpdatedAt(Instant.now());
+        var saved = settingRepo.save(setting);
+        var after = payMultiKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "SET_PAYMULTI_KEYS", "branch_gateway_settings", saved.getId(),
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(before.get("secretKeyLast4")),
+                        "webhookSecretSet", before.get("webhookSecretSet")),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(after.get("secretKeyLast4")),
+                        "webhookSecretSet", after.get("webhookSecretSet")), null);
+        return after;
+    }
+
+    /** Decrypted branch PayMultiGateway secret key, or empty when unset/unreadable. */
+    public Optional<String> branchPayMultiSecretKey(UUID saId) {
+        try {
+            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
+            var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
+            if (setting == null || setting.getPaymultiSecretKey() == null
+                    || setting.getPaymultiSecretKey().isBlank()) return Optional.empty();
+            return Optional.of(GatewaySecretCrypto.decrypt(setting.getPaymultiSecretKey(), gatewayKeySecret));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    /** Decrypted branch PayMultiGateway webhook secret, or empty when unset/unreadable. */
+    public Optional<String> branchPayMultiWebhookSecret(UUID saId) {
+        try {
+            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
+            var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
+            if (setting == null || setting.getPaymultiWebhookSecret() == null
+                    || setting.getPaymultiWebhookSecret().isBlank()) return Optional.empty();
+            return Optional.of(GatewaySecretCrypto.decrypt(setting.getPaymultiWebhookSecret(), gatewayKeySecret));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    /** Masked PLATFORM PayMultiGateway key status only — the values are never returned. */
+    public Map<String, Object> platformPayMultiKeyStatus() {
+        var row = platformKeyRepo.findById("PAYMULTI").orElse(null);
+        boolean keySet = row != null
+                && row.getEncryptedSecretKey() != null
+                && !row.getEncryptedSecretKey().isBlank();
+        boolean whSet = row != null
+                && row.getEncryptedWebhookSecret() != null
+                && !row.getEncryptedWebhookSecret().isBlank();
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", keySet);
+        out.put("secretKeyLast4", keySet ? row.getSecretKeyLast4() : null);
+        out.put("webhookSecretSet", whSet);
+        out.put("webhookSecretLast4", whSet ? row.getWebhookSecretLast4() : null);
+        return out;
+    }
+
+    /**
+     * Site-owner write of the PLATFORM (general) PayMultiGateway secret key +
+     * webhook secret. Used when a branch has NOT set its own keys.
+     * clear=true deletes the row and goes back to the env keys. Encrypted
+     * before storage; audit logs carry only set/unset + last4, never the
+     * values. Both halves are saved together, like the branch keys.
+     */
+    @Transactional
+    public Map<String, Object> setPlatformPayMultiKey(User owner, String secretKey, String webhookSecret, boolean clear) {
+        if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
+            throw ApiException.forbidden("Only the site owner can set the platform PayMultiGateway keys.");
+        }
+        var before = platformPayMultiKeyStatus();
+        if (clear) {
+            platformKeyRepo.deleteById("PAYMULTI");
+        } else {
+            String ks = requireKeySecret();
+            var existing = platformKeyRepo.findById("PAYMULTI").orElse(null);
+            // Start from the saved row (a blank field keeps its current
+            // value); then the final row must have both halves or neither.
+            String encKey = existing == null ? null : existing.getEncryptedSecretKey();
+            String last4Key = existing == null ? null : existing.getSecretKeyLast4();
+            String encWh = existing == null ? null : existing.getEncryptedWebhookSecret();
+            String last4Wh = existing == null ? null : existing.getWebhookSecretLast4();
+            try {
+                if (secretKey != null && !secretKey.isBlank()) {
+                    String v = secretKey.trim();
+                    encKey = GatewaySecretCrypto.encrypt(v, ks);
+                    last4Key = v.length() <= 4 ? v : v.substring(v.length() - 4);
+                }
+                if (webhookSecret != null && !webhookSecret.isBlank()) {
+                    String v = webhookSecret.trim();
+                    encWh = GatewaySecretCrypto.encrypt(v, ks);
+                    last4Wh = v.length() <= 4 ? v : v.substring(v.length() - 4);
+                }
+            } catch (Exception e) {
+                throw ApiException.badRequest("Could not store the PayMultiGateway keys.");
+            }
+            if ((encKey == null || encKey.isBlank()) != (encWh == null || encWh.isBlank())) {
+                throw ApiException.badRequest("Save both the secret key and the webhook secret together — a key without its webhook secret creates payments that can never settle by webhook.");
+            }
+            if (encKey == null || encKey.isBlank()) {
+                throw ApiException.badRequest("Enter the PayMultiGateway secret key and webhook secret, or use Remove to go back to the env keys.");
+            }
+            platformKeyRepo.save(PlatformGatewayKey.builder()
+                    .gateway("PAYMULTI")
+                    .encryptedSecretKey(encKey)
+                    .secretKeyLast4(last4Key)
+                    .encryptedWebhookSecret(encWh)
+                    .webhookSecretLast4(last4Wh)
+                    .updatedAt(Instant.now())
+                    .build());
+        }
+        var after = platformPayMultiKeyStatus();
+        auditService.log(owner.getId(), "SET_PLATFORM_PAYMULTI_KEYS", "platform_gateway_keys", null,
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(before.get("secretKeyLast4")),
+                        "webhookSecretSet", before.get("webhookSecretSet")),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(after.get("secretKeyLast4")),
+                        "webhookSecretSet", after.get("webhookSecretSet")), null);
+        return after;
+    }
+
+    /** Decrypted PLATFORM PayMultiGateway secret key, or empty when unset/unreadable. */
+    public Optional<String> platformPayMultiSecretKey() {
+        try {
+            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
+            var row = platformKeyRepo.findById("PAYMULTI").orElse(null);
+            if (row == null || row.getEncryptedSecretKey() == null
+                    || row.getEncryptedSecretKey().isBlank()) return Optional.empty();
+            return Optional.of(GatewaySecretCrypto.decrypt(row.getEncryptedSecretKey(), gatewayKeySecret));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    /** Decrypted PLATFORM PayMultiGateway webhook secret, or empty when unset/unreadable. */
+    public Optional<String> platformPayMultiWebhookSecret() {
+        try {
+            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
+            var row = platformKeyRepo.findById("PAYMULTI").orElse(null);
+            if (row == null || row.getEncryptedWebhookSecret() == null
+                    || row.getEncryptedWebhookSecret().isBlank()) return Optional.empty();
+            return Optional.of(GatewaySecretCrypto.decrypt(row.getEncryptedWebhookSecret(), gatewayKeySecret));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Decrypted platform PayMultiGateway keys for the eye toggle in the owner
+     * panel. Site-owner only. Audit-logged (set/unset + last4 only).
+     */
+    public Map<String, Object> revealPlatformPayMultiKeys(User owner) {
+        if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
+            throw ApiException.forbidden("Only the site owner can view the platform PayMultiGateway keys.");
+        }
+        var status = platformPayMultiKeyStatus();
+        auditService.log(owner.getId(), "REVEAL_PLATFORM_PAYMULTI_KEYS", "platform_gateway_keys", null,
+                Map.of("secretKeySet", status.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(status.get("secretKeyLast4")),
+                        "webhookSecretSet", status.get("webhookSecretSet")),
+                Map.of(), null);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKey", platformPayMultiSecretKey().orElse(null));
+        out.put("webhookSecret", platformPayMultiWebhookSecret().orElse(null));
+        return out;
+    }
+
     public Optional<UUID> resolveBranchSuperAdminId(UUID userId) {
         if (userId == null) return Optional.empty();
         var user = userRepo.findById(userId).orElse(null);
@@ -1313,8 +1582,9 @@ public class GatewayService {
     /**
      * Direct super-admin write of their OWN branch's gateways — no site
      * owner approval. Ghana is any ALLOWED_GH gateway (AkwaPay, CediLink,
-     * DuoSend); Nigeria is MANUAL (manual bank transfer) or
-     * FLUTTERWAVE (Flutterwave v3 + v4: bank transfer, USSD, card, Opay).
+     * DuoSend, PayMultiGateway); Nigeria is MANUAL (manual bank transfer),
+     * FLUTTERWAVE (Flutterwave v3 + v4: bank transfer, USSD, card, Opay)
+     * or PAYMULTI (PayMultiGateway bank transfer).
      * At least one side must be supplied; the other side keeps its
      * current value. A pending gateway request is left alone: the owner
      * can still approve/reject it, and an approval would then overwrite
@@ -1334,8 +1604,8 @@ public class GatewayService {
         }
         if (ng != null && !ng.isBlank()) {
             ngV = ng.trim().toUpperCase();
-            if (!"MANUAL".equals(ngV) && !"FLUTTERWAVE".equals(ngV)) {
-                throw ApiException.badRequest("Nigeria gateway is manual bank transfer or Flutterwave.");
+            if (!"MANUAL".equals(ngV) && !"FLUTTERWAVE".equals(ngV) && !"PAYMULTI".equals(ngV)) {
+                throw ApiException.badRequest("Nigeria gateway is manual bank transfer, Flutterwave or PayMultiGateway.");
             }
         }
         if (ghV == null && ngV == null) {
