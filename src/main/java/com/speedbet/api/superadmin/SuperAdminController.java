@@ -152,7 +152,14 @@ public class SuperAdminController {
      */
     @GetMapping("/admins/with-commission")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> adminsWithCommission(
-            @AuthenticationPrincipal User actor) {
+            @AuthenticationPrincipal User actor,
+            @RequestParam(required = false) String country) {
+        // v253: optional ?country=GH|NG — filters the already-fetched admin
+        // list in memory (no extra query; the v248 3-query batching stands).
+        // Every row also now carries commissionCurrency (from the admin's
+        // AffiliateCommissionBalance.currency, "GHS" when no balance row)
+        // and country (the admin's own country, normalised to GH/NG/...).
+        String bucket = requireCountryBucket(country);
         // v248: batched — was userRepo.findAll() (the WHOLE users table) + one
         // links query + one balance query PER admin, so the SA dashboard's
         // parallel calls timed out for a big SA on the slow host. Now 3
@@ -163,6 +170,11 @@ public class SuperAdminController {
         var admins = isOwner(actor)
                 ? userRepo.findAllByRole(UserRole.ADMIN)
                 : userRepo.findByRoleAndCreatedByAdminId(UserRole.ADMIN, actor.getId());
+        if (bucket != null) {
+            admins = admins.stream()
+                    .filter(u -> bucket.equals(CountryUtils.normalize(u.getCountry())))
+                    .toList();
+        }
         var adminIds = admins.stream().map(User::getId).toList();
         var linksByAdmin = adminIds.isEmpty() ? Map.<UUID, List<ReferralLink>>of()
                 : referralLinkRepo.findByAdminIdInOrderByCreatedAtDescIdDesc(adminIds).stream()
@@ -185,6 +197,9 @@ public class SuperAdminController {
             row.put("lastName", u.getLastName());
             row.put("commissionRate", activeLink != null ? activeLink.getCommissionPercent() : null);
             row.put("commissionBalance", balance == null ? BigDecimal.ZERO : balance.getBalance());
+            row.put("commissionCurrency", balance == null || balance.getCurrency() == null
+                    ? "GHS" : balance.getCurrency());
+            row.put("country", CountryUtils.normalize(u.getCountry()));
             row.put("totalEarned", balance == null ? BigDecimal.ZERO : balance.getTotalEarnedLifetime());
             row.put("totalPaidOut", balance == null ? BigDecimal.ZERO : balance.getTotalPaidOutLifetime());
             return row;
@@ -289,20 +304,52 @@ public class SuperAdminController {
 
     @GetMapping("/metrics")
     public ResponseEntity<ApiResponse<Map<String, Object>>> metrics(
-            @AuthenticationPrincipal User actor) {
-        // v244: the single-SA counts go through the bulk helpers (2 queries)
-        // instead of the old subtreeUserCount (one links query per admin).
-        long totalUsers  = isOwner(actor) ? userRepo.count()
-                : hierarchy.subtreeUserCountsBySuperAdmin(List.of(actor.getId()))
-                        .getOrDefault(actor.getId(), 0L);
-        long totalAdmins = isOwner(actor) ? userRepo.countByRole(UserRole.ADMIN)
-                : hierarchy.adminCountsBySuperAdmin(List.of(actor.getId()))
-                        .getOrDefault(actor.getId(), 0L);
+            @AuthenticationPrincipal User actor,
+            @RequestParam(required = false) String country) {
+        // v253: optional ?country=GH|NG — counts ONLY users/admins of that
+        // country. No param = current behaviour (both countries). Still
+        // batched: the country-filtered counts go through the v244-style
+        // bulk helpers (one grouped query per count), never a per-user loop.
+        String bucket = requireCountryBucket(country);
+        long totalUsers;
+        long totalAdmins;
+        if (bucket == null) {
+            // v244: the single-SA counts go through the bulk helpers (2 queries)
+            // instead of the old subtreeUserCount (one links query per admin).
+            totalUsers  = isOwner(actor) ? userRepo.count()
+                    : hierarchy.subtreeUserCountsBySuperAdmin(List.of(actor.getId()))
+                            .getOrDefault(actor.getId(), 0L);
+            totalAdmins = isOwner(actor) ? userRepo.countByRole(UserRole.ADMIN)
+                    : hierarchy.adminCountsBySuperAdmin(List.of(actor.getId()))
+                            .getOrDefault(actor.getId(), 0L);
+        } else if (isOwner(actor)) {
+            totalUsers  = hierarchy.countUsersByCountry(bucket);
+            totalAdmins = hierarchy.countAdminsByCountry(bucket);
+        } else {
+            totalUsers  = hierarchy.subtreeUserCountsBySuperAdmin(List.of(actor.getId()), bucket)
+                            .getOrDefault(actor.getId(), 0L);
+            totalAdmins = hierarchy.adminCountsBySuperAdmin(List.of(actor.getId()), bucket)
+                            .getOrDefault(actor.getId(), 0L);
+        }
         return ResponseEntity.ok(ApiResponse.ok(Map.of(
                 "totalUsers",  totalUsers,
                 "totalAdmins", totalAdmins,
                 "platform",    "SpeedBet"
         )));
+    }
+
+    /**
+     * v253: normalises an optional ?country=… param to a GH/NG bucket.
+     * Null (param absent) means "no filter". Anything that does not
+     * normalise to GH or NG is a 400 — the dashboard only ever sends GH/NG.
+     */
+    private static String requireCountryBucket(String country) {
+        if (country == null || country.isBlank()) return null;
+        String bucket = CountryUtils.normalize(country);
+        if (!CountryUtils.GH.equals(bucket) && !CountryUtils.NG.equals(bucket)) {
+            throw ApiException.badRequest("country must be GH or NG");
+        }
+        return bucket;
     }
 
     @GetMapping("/audit-log")
