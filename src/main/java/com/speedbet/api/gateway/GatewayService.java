@@ -1,5 +1,6 @@
 package com.speedbet.api.gateway;
 
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.speedbet.api.audit.AuditService;
 import com.speedbet.api.common.ApiException;
 import com.speedbet.api.referral.ReferralLinkRepository;
@@ -22,6 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Super-admin gateway workflow, with the owner's measures in place:
@@ -77,6 +79,21 @@ public class GatewayService {
     private final HierarchyService hierarchy;
     private final AuditService auditService;
 
+    // v255: branch-resolution cache. resolveBranchSuperAdmin is 2–3
+    // uncached DB lookups and ran on every PayMulti init (x2), every
+    // status poll and every verifier entry. Present results only, 60s
+    // TTL — branch assignment is set once (referral codes are once-only,
+    // 409 on re-set; createdByAdminId never changes) and never
+    // reassigned, so no stale-branch scenario can change money routing;
+    // the TTL bounds even a theoretical change to 60s. Empty results
+    // are NOT cached, so a user who later gets a referral resolves
+    // fresh. A manual Caffeine cache (not @Cacheable): internal callers
+    // in this class bypass the Spring proxy, so an annotation would
+    // only help external callers. The v246 save-verify path reads the
+    // setting row directly via settingRepo and never touches this.
+    private final com.github.benmanes.caffeine.cache.Cache<UUID, UUID> branchSuperAdminCache =
+            Caffeine.newBuilder().expireAfterWrite(60, TimeUnit.SECONDS).maximumSize(1000).build();
+
     // Server env secret that encrypts super-admin gateway credentials.
     // Direct env reference (no application.properties entry needed):
     // set GATEWAY_KEY_SECRET on Railway. Blank = fail-closed: saving
@@ -128,6 +145,16 @@ public class GatewayService {
     public Optional<UUID> resolveBranchSuperAdmin(User user) {
         if (user == null) return Optional.empty();
         if (user.getRole() == UserRole.SUPER_ADMIN) return Optional.of(user.getId());
+        var cached = branchSuperAdminCache.getIfPresent(user.getId());
+        if (cached != null) return Optional.of(cached);
+        var resolved = resolveBranchSuperAdminUncached(user);
+        resolved.ifPresent(sa -> branchSuperAdminCache.put(user.getId(), sa));
+        return resolved;
+    }
+
+    /** Uncached branch resolution — see resolveBranchSuperAdmin for the 60s present-only cache. */
+    private Optional<UUID> resolveBranchSuperAdminUncached(User user) {
+        if (user == null) return Optional.empty();
         if (user.getRole() == UserRole.ADMIN) return hierarchy.superAdminOfAdmin(user.getId());
         // End user: referral link owner first, then direct creator.
         if (user.getReferredViaLinkId() != null) {
