@@ -165,7 +165,7 @@ public class PayMultiController {
     private static final BigDecimal MIN_NGN = new BigDecimal("500");
 
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
-    private static final Duration VERIFY_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration VERIFY_TIMEOUT = Duration.ofSeconds(5); // v254: was 2s — a slow provider retrieve failed outright instead of answering
 
     // Webhook signature timestamps older than this are rejected (doc: 5 min).
     private static final long SIGNATURE_MAX_AGE_SECONDS = 300;
@@ -461,6 +461,23 @@ public class PayMultiController {
         }
         assertReferenceBelongsTo(user, ref);
         log.info("[PayMulti][status] userId='{}' ref='{}' paymentId='{}'", user.getId(), ref, paymentId);
+
+        // v254: DB short-circuit — this ref already has a DEPOSIT row, so the
+        // wallet is credited and no provider retrieve (and no gateway-key
+        // resolution / AES decrypt) is needed. The amount is our own credited
+        // amount, in the same major units this endpoint normally returns, so
+        // the frontend sees exactly what the normal already-credited path
+        // returns. Same semantics as the credit-path idempotency check.
+        var alreadyCredited = walletService.creditedDepositAmount(ref);
+        if (alreadyCredited.isPresent()) {
+            log.info("[PayMulti][status] SHORT-CIRCUIT — ref='{}' already credited, no provider retrieve", ref);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("credited", false);
+            out.put("status", "success");
+            out.put("message", "Payment was already processed.");
+            out.put("amount", alreadyCredited.get());
+            return ResponseEntity.ok(ApiResponse.ok(out));
+        }
 
         String pid = paymentId;
         if ((pid == null || pid.isBlank()) && PENDING.get(ref) != null) {
@@ -1218,7 +1235,7 @@ public class PayMultiController {
         // Never retry POSTs (a retried create would need the same
         // Idempotency-Key; the frontend retries instead).
         if (method == HttpMethod.GET) {
-            int maxRetries = "retrieve".equals(tag) ? 0 : 2;
+            int maxRetries = "retrieve".equals(tag) ? 1 : 2; // v254: retrieve gets max 1 retry (was 0)
             mono = mono.retryWhen(Retry.backoff(maxRetries, Duration.ofMillis(300))
                     .filter(ex -> ex instanceof TimeoutException
                             || ex instanceof WebClientRequestException
