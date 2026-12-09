@@ -69,6 +69,11 @@ public class GatewayService {
     public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "CEDILINK", "DUOSEND", "PAYMULTI");
     public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE", "PAYMULTI");
 
+    // v258: Ghana manual MoMo networks the SA can pick for their receiving
+    // number — MTN, Telecel, AirtelTigo, G-Money. Stored uppercase; the
+    // deposit page shows the picked network as a pill next to the number.
+    public static final Set<String> ALLOWED_GH_MOMO_NETWORKS = Set.of("MTN", "TELECEL", "AIRTELTIGO", "GMONEY");
+
     private final BranchGatewaySettingRepository settingRepo;
     private final PlatformGatewayKeyRepository platformKeyRepo;
     private final PlatformSettingRepository platformSettingRepo;
@@ -194,21 +199,23 @@ public class GatewayService {
     }
 
     /**
-     * Ghana manual MoMo (MoMoPay) details for a branch setting, or null when
-     * the super admin has not set all three. The deposit page hides the
-     * manual MoMo option on null — half-set details are never shown to users.
+     * Ghana manual MoMo receiving details for a branch setting, or null
+     * when the super admin has not set all three (v258: number, name,
+     * network). The deposit page hides the manual MoMo option on null —
+     * half-set details are never shown to users. The legacy v179 MoMoPay
+     * merchant columns no longer gate anything.
      */
     public static Map<String, Object> ghManualMomoRow(BranchGatewaySetting s) {
         if (s == null
-                || s.getGhManualMomoMerchantId() == null || s.getGhManualMomoMerchantId().isBlank()
-                || s.getGhManualMomoMerchantName() == null || s.getGhManualMomoMerchantName().isBlank()
-                || s.getGhManualMomoAccountName() == null || s.getGhManualMomoAccountName().isBlank()) {
+                || s.getGhManualMomoNumber() == null || s.getGhManualMomoNumber().isBlank()
+                || s.getGhManualMomoName() == null || s.getGhManualMomoName().isBlank()
+                || s.getGhManualMomoNetwork() == null || s.getGhManualMomoNetwork().isBlank()) {
             return null;
         }
         var row = new LinkedHashMap<String, Object>();
-        row.put("merchantId", s.getGhManualMomoMerchantId());
-        row.put("merchantName", s.getGhManualMomoMerchantName());
-        row.put("accountName", s.getGhManualMomoAccountName());
+        row.put("number", s.getGhManualMomoNumber());
+        row.put("name", s.getGhManualMomoName());
+        row.put("network", s.getGhManualMomoNetwork());
         return row;
     }
 
@@ -219,6 +226,21 @@ public class GatewayService {
      */
     public static boolean ghManualMomoEnabled(BranchGatewaySetting s) {
         return s == null || s.getGhManualMomoEnabled() == null || s.getGhManualMomoEnabled();
+    }
+
+    /**
+     * v258: whether THIS user may submit a manual MoMo deposit right now —
+     * their branch has all three receiving details set AND the option is
+     * switched on. MomoDepositService.submit() enforces this server-side,
+     * so a direct API submit cannot bypass a switched-off or unset option.
+     * A user with no branch (no setting row) has no receiving details, so
+     * this is false — the deposit page never shows them the option either.
+     */
+    public boolean ghManualMomoAvailableFor(User user) {
+        var saId = resolveBranchSuperAdmin(user);
+        if (saId.isEmpty()) return false;
+        var setting = settingRepo.findBySuperAdminId(saId.get()).orElse(null);
+        return setting != null && ghManualMomoEnabled(setting) && ghManualMomoRow(setting) != null;
     }
 
     /**
@@ -385,35 +407,38 @@ public class GatewayService {
 
     /**
      * Direct super-admin write — deliberately NOT the gateway-request flow.
-     * These MoMoPay details are the super admin's OWN receiving merchant
-     * for manual Ghanaian deposits, so the super admin sets them directly
-     * and they go live immediately. Unlike setNgManualBank, this does NOT
-     * flip ghGateway: manual MoMo is an ADDITIONAL deposit option next to
-     * the gateway checkout, not a replacement for it. Plain ADMINs and the
-     * site owner are refused here (the owner uses the owner endpoints,
-     * never a branch's details).
+     * These MoMo details are the super admin's OWN receiving number for
+     * manual Ghanaian deposits (v258: number, name, network), so the super
+     * admin sets them directly and they go live immediately. Unlike
+     * setNgManualBank, this does NOT flip ghGateway: manual MoMo is an
+     * ADDITIONAL deposit option next to the gateway checkout, not a
+     * replacement for it. Plain ADMINs and the site owner are refused here
+     * (the owner uses the owner endpoints, never a branch's details).
      */
     @Transactional
-    public Map<String, Object> setGhManualMomo(User sa, String merchantId, String merchantName, String accountName) {
+    public Map<String, Object> setGhManualMomo(User sa, String number, String name, String network) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
             throw ApiException.forbidden("Only a super admin can set manual MoMo details for their branch.");
         }
-        var mid = merchantId == null ? "" : merchantId.trim();
-        var mname = merchantName == null ? "" : merchantName.trim();
-        var aname = accountName == null ? "" : accountName.trim();
-        if (mid.isEmpty() || mname.isEmpty() || aname.isEmpty()) {
-            throw ApiException.badRequest("Merchant ID, merchant name and account name are all required.");
+        var num = number == null ? "" : number.trim();
+        var nm = name == null ? "" : name.trim();
+        var net = network == null ? "" : network.trim().toUpperCase();
+        if (num.isEmpty() || nm.isEmpty() || net.isEmpty()) {
+            throw ApiException.badRequest("MoMo number, name and network are all required.");
         }
-        if (mid.length() > 50 || mname.length() > 100 || aname.length() > 100) {
-            throw ApiException.badRequest("Manual MoMo details are too long (merchant ID max 50, merchant / account name max 100).");
+        if (!ALLOWED_GH_MOMO_NETWORKS.contains(net)) {
+            throw ApiException.badRequest("Network must be one of: MTN, Telecel, AirtelTigo, G-Money.");
+        }
+        if (num.length() > 50 || nm.length() > 100 || net.length() > 20) {
+            throw ApiException.badRequest("Manual MoMo details are too long (number max 50, name max 100).");
         }
         var setting = settingRepo.findBySuperAdminId(sa.getId())
                 .orElseGet(() -> BranchGatewaySetting.builder()
                         .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
         var before = ghManualMomoRow(setting);
-        setting.setGhManualMomoMerchantId(mid);
-        setting.setGhManualMomoMerchantName(mname);
-        setting.setGhManualMomoAccountName(aname);
+        setting.setGhManualMomoNumber(num);
+        setting.setGhManualMomoName(nm);
+        setting.setGhManualMomoNetwork(net);
         if (setting.getGhManualMomoEnabled() == null) {
             setting.setGhManualMomoEnabled(true);
         }
@@ -440,7 +465,7 @@ public class GatewayService {
         }
         var setting = settingRepo.findBySuperAdminId(sa.getId()).orElse(null);
         if (setting == null || ghManualMomoRow(setting) == null) {
-            throw ApiException.badRequest("Set your MoMoPay merchant details first — there is nothing to switch on yet.");
+            throw ApiException.badRequest("Set your MoMo number, name and network first — there is nothing to switch on yet.");
         }
         var before = ghManualMomoEnabled(setting);
         setting.setGhManualMomoEnabled(enabled);

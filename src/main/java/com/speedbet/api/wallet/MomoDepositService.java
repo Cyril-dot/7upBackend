@@ -70,8 +70,19 @@ public class MomoDepositService {
         // MoMo submissions server-side too — unlike the older bank-deposit
         // submit, which the page alone blocks.
         gatewayService.requireDepositsEnabled(user);
-        // Prevent duplicate submissions with the same MoMo transaction ID
-        if (repo.existsByTransactionId(req.getTransactionId())) {
+        // v258: the branch must actually offer manual MoMo right now —
+        // receiving details set AND the option switched on. A direct API
+        // submit cannot bypass a switched-off or unset option.
+        if (!gatewayService.ghManualMomoAvailableFor(user)) {
+            throw ApiException.badRequest(
+                    "Manual MoMo is not available for your branch right now.");
+        }
+        // v258: duplicate Transaction ID check ONLY when a TxID was
+        // supplied. A blank TxID means the SA verifies from the screenshot
+        // alone, so blank submissions must never 409 against each other.
+        var txId = req.getTransactionId() == null ? null : req.getTransactionId().trim();
+        if (txId != null && txId.isEmpty()) txId = null;
+        if (txId != null && repo.existsByTransactionId(txId)) {
             throw ApiException.conflict(
                     "A deposit with this transaction ID was already submitted.");
         }
@@ -90,11 +101,16 @@ public class MomoDepositService {
                         + java.text.NumberFormat.getInstance(java.util.Locale.US).format(effGhMin));
             }
         }
+        // v258: expected credit defaults to the amount sent when the
+        // submitter left it out — the SA queue prefill reads it, so it
+        // must never be null in the stored row.
+        var expected = req.getExpectedGhsCredit() != null
+                ? req.getExpectedGhsCredit() : req.getGhsAmountSent();
         MomoDeposit deposit = MomoDeposit.builder()
                 .userId(userId)
-                .transactionId(req.getTransactionId().trim())
+                .transactionId(txId)
                 .ghsAmountSent(req.getGhsAmountSent())
-                .expectedGhsCredit(req.getExpectedGhsCredit())
+                .expectedGhsCredit(expected)
                 .senderName(req.getSenderName())
                 .screenshotUrl(req.getScreenshotUrl())
                 .userNote(req.getUserNote())
@@ -115,15 +131,20 @@ public class MomoDepositService {
                     "Only PENDING deposits can be approved. Current status: " + deposit.getStatus());
         }
 
-        // Credit the wallet
+        // Credit the wallet. v258: the providerRef falls back to the
+        // deposit id when no Transaction ID was supplied, so the
+        // WalletService.credit idempotency key still works for TxID-less
+        // submissions. (Map.of forbids null values, so the metadata
+        // transactionId is "" when there is none.)
         Transaction tx = walletService.credit(
                 deposit.getUserId(),
                 req.getCreditedGhsAmount(),
                 TxKind.DEPOSIT,
-                "MOMO_DEPOSIT:" + deposit.getTransactionId(),
+                "MOMO_DEPOSIT:" + (deposit.getTransactionId() != null
+                        ? deposit.getTransactionId() : deposit.getId().toString()),
                 Map.of(
                         "depositId",         deposit.getId().toString(),
-                        "transactionId",     deposit.getTransactionId(),
+                        "transactionId",     deposit.getTransactionId() == null ? "" : deposit.getTransactionId(),
                         "ghsAmountSent",     deposit.getGhsAmountSent().toPlainString(),
                         "approvedBy",        adminId.toString()
                 )
