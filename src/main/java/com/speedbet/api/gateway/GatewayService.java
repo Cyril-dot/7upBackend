@@ -1295,6 +1295,18 @@ public class GatewayService {
         out.put("secretKeyLast4", keySet ? setting.getPaymultiSecretKeyLast4() : null);
         out.put("webhookSecretSet", whSet);
         out.put("webhookSecretLast4", whSet ? setting.getPaymultiWebhookSecretLast4() : null);
+        // v257: the mode the branch key runs in — "test" or "live" —
+        // from the key prefix only. The decrypted value is never
+        // returned or logged; only the mode leaves this method. Test
+        // keys never send a real MoMo prompt, so the SA must be able
+        // to see the mode in the panel.
+        String mode = null;
+        if (keySet) {
+            mode = branchPayMultiSecretKey(saId)
+                    .map(k -> k.startsWith("sk_live_") ? "live" : k.startsWith("sk_test_") ? "test" : "unknown")
+                    .orElse(null);
+        }
+        out.put("secretKeyMode", mode);
         return out;
     }
 
@@ -1446,6 +1458,15 @@ public class GatewayService {
         out.put("secretKeyLast4", keySet ? row.getSecretKeyLast4() : null);
         out.put("webhookSecretSet", whSet);
         out.put("webhookSecretLast4", whSet ? row.getWebhookSecretLast4() : null);
+        // v257: same mode flag as the branch key status (prefix only,
+        // value never leaves this method).
+        String mode = null;
+        if (keySet) {
+            mode = platformPayMultiSecretKey()
+                    .map(k -> k.startsWith("sk_live_") ? "live" : k.startsWith("sk_test_") ? "test" : "unknown")
+                    .orElse(null);
+        }
+        out.put("secretKeyMode", mode);
         return out;
     }
 
