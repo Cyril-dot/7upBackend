@@ -8,6 +8,7 @@ import com.speedbet.api.user.UserRole;
 import com.speedbet.api.user.UserStatus;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -220,6 +221,14 @@ public class ReferralService {
      * @param userId  the depositing referred user
      * @param deposit gross deposit amount, in the depositor's own currency
      */
+    // v254: @Async — commission attribution runs after the credit transaction
+    // has committed (callers invoke this after walletService.credit returns,
+    // and no deposit controller is @Transactional), so moving it off the
+    // request thread cannot see uncommitted state. @Async is already enabled
+    // app-wide (AsyncConfig, used by WithdrawalEmailService). Failure was
+    // already swallowed at every call site, so correctness is unchanged —
+    // only the deposit response no longer waits on the commission writes.
+    @Async
     @Transactional
     public void attributeCommission(UUID userId, BigDecimal deposit) {
         log.info("attributeCommission: userId={} deposit={}", userId, deposit);

@@ -83,6 +83,22 @@ public class WalletService {
         return providerRef != null && txRepo.existsByProviderRef(providerRef);
     }
 
+    /**
+     * v254: amount of the DEPOSIT already credited under this provider ref,
+     * or empty when nothing was credited yet. The status endpoints use this
+     * as a DB short-circuit: a ref with a DEPOSIT row here is already paid,
+     * so the poll can answer success without another provider retrieve
+     * (and without resolving/decrypting gateway keys). Same semantics as
+     * the idempotency check in credit(): only a row this credit path wrote
+     * counts — other kinds sharing a ref never short-circuit.
+     */
+    public java.util.Optional<BigDecimal> creditedDepositAmount(String providerRef) {
+        if (providerRef == null) return java.util.Optional.empty();
+        return txRepo.findByProviderRef(providerRef)
+                .filter(tx -> tx.getKind() == TxKind.DEPOSIT)
+                .map(Transaction::getAmount);
+    }
+
     @Transactional(isolation = Isolation.SERIALIZABLE)
     public Transaction credit(UUID userId, BigDecimal amount, TxKind kind,
                               String providerRef, Map<String, Object> metadata) {

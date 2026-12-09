@@ -175,13 +175,18 @@ public class AkwaPayController {
     private record CachedVerify(Map<String, Object> body, long expiresAt) {}
     private final ConcurrentHashMap<String, CachedVerify> verifyCache = new ConcurrentHashMap<>();
     private static final long VERIFY_CACHE_TTL_MS = 24L * 60 * 60 * 1000;
-    // Intent creation gets a much longer leash: the ShinobiPay API runs on a
+    // Intent creation gets a longer leash: the ShinobiPay API runs on a
     // free-tier host that can cold-start for ~60s, and a 15s timeout turned
     // every cold start into a failed deposit. Retrying a create is safe —
     // the same Idempotency-Key and the same reference are replayed, so the
-    // API deduplicates instead of double-charging.
-    private final Duration akwapayCreateTimeout = Duration.ofSeconds(60);
-    private final long     akwapayRetryAttempts = 2;
+    // API deduplicates instead of double-charging (the retry filter below
+    // only fires on timeout / transport errors, never on 4xx/5xx answers).
+    // v254: 30s + max 1 retry (was 60s + 2 retries, worst ~180s). A retry
+    // after a cold-start timeout can hit a warm host, so the worst case is
+    // now ~60s instead of ~180s; the frontend's 25s BAPI abort still bounds
+    // what the user waits through on a cold start (see report).
+    private final Duration akwapayCreateTimeout = Duration.ofSeconds(30);
+    private final long     akwapayRetryAttempts = 1;
 
     private static final long     SIGNATURE_TOLERANCE_SECONDS = 300;
     private static final Map<String, String> GH_NETWORK_PREFIXES = new LinkedHashMap<>();

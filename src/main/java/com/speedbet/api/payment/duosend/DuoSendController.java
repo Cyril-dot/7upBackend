@@ -129,12 +129,12 @@ public class DuoSendController {
     // DuoSend takes 2% from the customer on top of the requested amount.
     private static final BigDecimal FEE_RATE = new BigDecimal("0.02");
 
-    // Init calls get 30s each; verify (status check) gets a short timeout
-    // so a slow DuoSend verify fails fast instead of blocking the poll.
-    // The frontend poll IS the retry — it re-checks almost immediately.
-    // The init POST keeps the full 30s and is never retried.
+    // Init calls get 30s each; verify (status check) gets 5s (v254: was
+    // 2s) plus max 1 retry for retrieve, so a slow provider retrieve
+    // answers instead of failing outright. The init POST keeps the full
+    // 30s and is never retried.
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
-    private static final Duration VERIFY_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration VERIFY_TIMEOUT = Duration.ofSeconds(5); // v254: was 2s — a slow provider retrieve failed outright instead of answering
 
     // Webhook signature timestamps older than this are rejected.
     private static final long SIGNATURE_MAX_AGE_SECONDS = 300;
@@ -436,6 +436,23 @@ public class DuoSendController {
         }
         assertReferenceBelongsTo(user, ref);
         log.info("[DuoSend][status] userId='{}' ref='{}' intentId='{}'", user.getId(), ref, intentId);
+
+        // v254: DB short-circuit — this ref already has a DEPOSIT row, so the
+        // wallet is credited and no provider retrieve (and no gateway-key
+        // resolution / AES decrypt) is needed. The amount is our own credited
+        // amount, in the same major units this endpoint normally returns, so
+        // the frontend sees exactly what the normal already-credited path
+        // returns. Same semantics as the credit-path idempotency check.
+        var alreadyCredited = walletService.creditedDepositAmount(ref);
+        if (alreadyCredited.isPresent()) {
+            log.info("[DuoSend][status] SHORT-CIRCUIT — ref='{}' already credited, no provider retrieve", ref);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("credited", false);
+            out.put("status", "success");
+            out.put("message", "Payment was already processed.");
+            out.put("amount", alreadyCredited.get());
+            return ResponseEntity.ok(ApiResponse.ok(out));
+        }
 
         // The intent id comes from the frontend (init returned it); fall
         // back to the background-verifier map when the frontend has none
@@ -976,7 +993,7 @@ public class DuoSendController {
 
         // Retry only idempotent GETs, and only on network/timeout/5xx. Never retry POSTs.
         if (method == HttpMethod.GET) {
-            int maxRetries = "retrieve".equals(tag) ? 0 : 2;
+            int maxRetries = "retrieve".equals(tag) ? 1 : 2; // v254: retrieve gets max 1 retry (was 0)
             mono = mono.retryWhen(Retry.backoff(maxRetries, Duration.ofMillis(300))
                     .filter(ex -> ex instanceof TimeoutException
                             || ex instanceof WebClientRequestException

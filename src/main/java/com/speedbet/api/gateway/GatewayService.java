@@ -10,6 +10,8 @@ import com.speedbet.api.user.UserRepository;
 import com.speedbet.api.user.UserRole;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cache.annotation.CacheEvict;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -461,6 +463,11 @@ public class GatewayService {
      * set/unset + last4, never a value.
      */
     @Transactional
+    // v254: evict BEFORE the save runs, so any re-read inside this call
+    // (and every deposit-path read after it) sees the new keys, never a
+    // cached old one. The v246 save-verify re-reads the row directly and
+    // is unaffected by the cache either way.
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setGhanaKeys(User sa, String secretKey, String webhookSecret, boolean clear) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
             throw ApiException.forbidden("Only a super admin can set AkwaPay credentials for their branch.");
@@ -518,6 +525,11 @@ public class GatewayService {
     }
 
     /** Decrypted branch secret key, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'akwa-branch-secret:' + #saId")
     public Optional<String> branchSecretKey(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -531,6 +543,11 @@ public class GatewayService {
     }
 
     /** Decrypted branch webhook secret, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'akwa-branch-webhook:' + #saId")
     public Optional<String> branchWebhookSecret(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -691,6 +708,11 @@ public class GatewayService {
      * that can never settle by webhook, so both-or-neither.
      */
     @Transactional
+    // v254: evict BEFORE the save runs, so any re-read inside this call
+    // (and every deposit-path read after it) sees the new keys, never a
+    // cached old one. The v246 save-verify re-reads the row directly and
+    // is unaffected by the cache either way.
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setCediLinkKeys(User sa, String secretKey, String webhookSecret, boolean clear) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
             throw ApiException.forbidden("Only a super admin can set CediLink credentials for their branch.");
@@ -751,6 +773,11 @@ public class GatewayService {
     }
 
     /** Decrypted branch CediLink secret key, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'cd-branch-secret:' + #saId")
     public Optional<String> branchCediLinkSecretKey(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -764,6 +791,11 @@ public class GatewayService {
     }
 
     /** Decrypted branch CediLink webhook secret, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'cd-branch-webhook:' + #saId")
     public Optional<String> branchCediLinkWebhookSecret(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -801,6 +833,11 @@ public class GatewayService {
      * values. Both halves are saved together, like the branch keys.
      */
     @Transactional
+    // v254: evict BEFORE the save runs, so any re-read inside this call
+    // (and every deposit-path read after it) sees the new keys, never a
+    // cached old one. The v246 save-verify re-reads the row directly and
+    // is unaffected by the cache either way.
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setPlatformCediLinkKey(User owner, String secretKey, String webhookSecret, boolean clear) {
         if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
             throw ApiException.forbidden("Only the site owner can set the platform CediLink keys.");
@@ -858,6 +895,11 @@ public class GatewayService {
     }
 
     /** Decrypted PLATFORM CediLink secret key, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'cd-platform-secret'")
     public Optional<String> platformCediLinkSecretKey() {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -871,6 +913,11 @@ public class GatewayService {
     }
 
     /** Decrypted PLATFORM CediLink webhook secret, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'cd-platform-webhook'")
     public Optional<String> platformCediLinkWebhookSecret() {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -959,6 +1006,11 @@ public class GatewayService {
      * that can never settle by webhook, so both-or-neither like CediLink.
      */
     @Transactional
+    // v254: evict BEFORE the save runs, so any re-read inside this call
+    // (and every deposit-path read after it) sees the new keys, never a
+    // cached old one. The v246 save-verify re-reads the row directly and
+    // is unaffected by the cache either way.
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setDuoSendKeys(User sa, String secretKey, String webhookSecret, boolean clear) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
             throw ApiException.forbidden("Only a super admin can set DuoSend credentials for their branch.");
@@ -1019,6 +1071,11 @@ public class GatewayService {
     }
 
     /** Decrypted branch DuoSend secret key, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'ds-branch-secret:' + #saId")
     public Optional<String> branchDuoSendSecretKey(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -1032,6 +1089,11 @@ public class GatewayService {
     }
 
     /** Decrypted branch DuoSend webhook secret, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'ds-branch-webhook:' + #saId")
     public Optional<String> branchDuoSendWebhookSecret(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -1069,6 +1131,11 @@ public class GatewayService {
      * values. Both halves are saved together, like the branch keys.
      */
     @Transactional
+    // v254: evict BEFORE the save runs, so any re-read inside this call
+    // (and every deposit-path read after it) sees the new keys, never a
+    // cached old one. The v246 save-verify re-reads the row directly and
+    // is unaffected by the cache either way.
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setPlatformDuoSendKey(User owner, String secretKey, String webhookSecret, boolean clear) {
         if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
             throw ApiException.forbidden("Only the site owner can set the platform DuoSend keys.");
@@ -1126,6 +1193,11 @@ public class GatewayService {
     }
 
     /** Decrypted PLATFORM DuoSend secret key, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'ds-platform-secret'")
     public Optional<String> platformDuoSendSecretKey() {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -1139,6 +1211,11 @@ public class GatewayService {
     }
 
     /** Decrypted PLATFORM DuoSend webhook secret, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'ds-platform-webhook'")
     public Optional<String> platformDuoSendWebhookSecret() {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -1228,6 +1305,11 @@ public class GatewayService {
      * that can never settle by webhook, so both-or-neither like CediLink.
      */
     @Transactional
+    // v254: evict BEFORE the save runs, so any re-read inside this call
+    // (and every deposit-path read after it) sees the new keys, never a
+    // cached old one. The v246 save-verify re-reads the row directly and
+    // is unaffected by the cache either way.
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setPayMultiKeys(User sa, String secretKey, String webhookSecret, boolean clear) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
             throw ApiException.forbidden("Only a super admin can set PayMultiGateway credentials for their branch.");
@@ -1288,6 +1370,11 @@ public class GatewayService {
     }
 
     /** Decrypted branch PayMultiGateway secret key, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'pm-branch-secret:' + #saId")
     public Optional<String> branchPayMultiSecretKey(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -1301,6 +1388,11 @@ public class GatewayService {
     }
 
     /** Decrypted branch PayMultiGateway webhook secret, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'pm-branch-webhook:' + #saId")
     public Optional<String> branchPayMultiWebhookSecret(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -1338,6 +1430,11 @@ public class GatewayService {
      * values. Both halves are saved together, like the branch keys.
      */
     @Transactional
+    // v254: evict BEFORE the save runs, so any re-read inside this call
+    // (and every deposit-path read after it) sees the new keys, never a
+    // cached old one. The v246 save-verify re-reads the row directly and
+    // is unaffected by the cache either way.
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setPlatformPayMultiKey(User owner, String secretKey, String webhookSecret, boolean clear) {
         if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
             throw ApiException.forbidden("Only the site owner can set the platform PayMultiGateway keys.");
@@ -1395,6 +1492,11 @@ public class GatewayService {
     }
 
     /** Decrypted PLATFORM PayMultiGateway secret key, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'pm-platform-secret'")
     public Optional<String> platformPayMultiSecretKey() {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
@@ -1408,6 +1510,11 @@ public class GatewayService {
     }
 
     /** Decrypted PLATFORM PayMultiGateway webhook secret, or empty when unset/unreadable. */
+    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
+    // status polls resolve keys every 250ms. Evicted on every key save.
+    // NOTE: Spring does not cache an empty Optional, so an unset key still
+    // reads the row per call; a SET key is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'pm-platform-webhook'")
     public Optional<String> platformPayMultiWebhookSecret() {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
