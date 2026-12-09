@@ -100,11 +100,14 @@ import java.util.regex.Pattern;
  * {paymentId, resend: true} for a new code — which calls
  * POST /api/v1/payments/:id/otp.
  *
- * Hosted checkout fallback: a create that answers with a checkout_url
- * (e.g. status requires_payment_method) is passed through to the
- * frontend, which shows an "Open checkout" link. Fulfilment NEVER
- * trusts the redirect alone — credit only happens from a
- * payment.succeeded webhook or a retrieve that says succeeded.
+ * Hosted checkout fallback (v257): a checkout_url is passed through
+ * to the frontend ONLY when the payment genuinely requires it (status
+ * requires_payment_method). A direct MoMo charge answers "processing"
+ * with the prompt already on the phone AND still carries a
+ * checkout_url — handing that through used to open the checkout page
+ * instead of waiting for the prompt. Fulfilment NEVER trusts the
+ * redirect alone — credit only happens from a payment.succeeded
+ * webhook or a retrieve that says succeeded.
  *
  * Money rule (v252 decision — customer pays the fee on top, same as
  * CediLink/DuoSend): the confirm card shows principal + fee + total,
@@ -379,14 +382,27 @@ public class PayMultiController {
         var out = new LinkedHashMap<String, Object>();
         out.put("reference", reference);
         out.put("paymentId", paymentId);
-        out.put("status", requiresOtp(created) ? "requires_otp" : ("failed".equalsIgnoreCase(rawStatus) ? "failed" : "PENDING"));
+        // v257: pass requires_payment_method through (was collapsed to
+        // PENDING) — the frontend must be able to tell a payment that
+        // genuinely needs the hosted checkout apart from a processing
+        // direct charge whose prompt is already on the phone.
+        out.put("status", requiresOtp(created) ? "requires_otp"
+                : ("failed".equalsIgnoreCase(rawStatus) ? "failed"
+                : ("requires_payment_method".equalsIgnoreCase(rawStatus) ? "requires_payment_method" : "PENDING")));
         out.put("amount", amount);
         out.put("fee", fee);
         out.put("total", total);
         out.put("currency", currency);
         if (network != null) out.put("network", network);
         if (nextAction != null) out.put("next_action", nextAction);
-        if (checkoutUrl != null) out.put("checkout_url", checkoutUrl);
+        // v257: hand the hosted checkout to the frontend ONLY when the
+        // payment genuinely requires it (requires_payment_method — no
+        // payment_method was accepted). A direct MoMo charge answers
+        // "processing" with the prompt already on the phone AND still
+        // carries a checkout_url; passing that through made the
+        // frontend open the checkout page instead of waiting for the
+        // prompt, and the payment sat pending there forever (9 Dec 2026).
+        if (checkoutUrl != null && "requires_payment_method".equalsIgnoreCase(rawStatus)) out.put("checkout_url", checkoutUrl);
         // NG bank transfer details live in next_action — surface them
         // top-level too, so the frontend can render them without digging.
         if (ng) {
@@ -602,8 +618,16 @@ public class PayMultiController {
         if (bt != null) out.put("bankTransfer", bt);
         var fc = extractFailureCode(retrieved);
         if (fc != null) out.put("failureCode", fc);
+        // v257: same rule as init — the hosted checkout is only handed
+        // out when the payment genuinely requires it. A processing
+        // direct charge still carries a checkout_url; the poll must
+        // never be told to open it.
+        var rawRetrievedStatus = retrieved.get("status") != null ? String.valueOf(retrieved.get("status")) : null;
+        if (rawRetrievedStatus == null && retrieved.get("data") instanceof Map<?, ?> dmStatus) {
+            rawRetrievedStatus = ((Map<String, Object>) dmStatus).get("status") != null ? String.valueOf(((Map<String, Object>) dmStatus).get("status")) : null;
+        }
         var checkoutUrl = retrieved.get("checkout_url") != null ? String.valueOf(retrieved.get("checkout_url")) : null;
-        if (checkoutUrl != null) out.put("checkout_url", checkoutUrl);
+        if (checkoutUrl != null && "requires_payment_method".equalsIgnoreCase(rawRetrievedStatus)) out.put("checkout_url", checkoutUrl);
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
@@ -1044,6 +1068,13 @@ public class PayMultiController {
                     var parsed = (Map<String, Object>) objectMapper.readValue(body, Map.class);
                     if (parsed.get("available") != null) out.put("available", parsed.get("available"));
                     if (parsed.get("currencies") != null) out.put("currencies", parsed.get("currencies"));
+                    // v257: the balance answers livemode — the one field
+                    // that says whether this key is TEST or LIVE without
+                    // ever showing the key. Surfaced so SA diagnostics
+                    // can name the mode (test keys never send a real
+                    // MoMo prompt, so a stuck-pending payment is
+                    // explained at a glance).
+                    if (parsed.get("livemode") != null) out.put("livemode", parsed.get("livemode"));
                 } catch (Exception ignored) { }
                 out.put("message", "Key works — balance endpoint answered.");
             }
