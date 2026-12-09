@@ -77,18 +77,32 @@ public class BranchGatewaySetting {
     @Column(name = "ng_manual_account_name", length = 100)
     private String ngManualAccountName;
 
-    // ── Ghana: this branch's OWN manual MoMo (MoMoPay) receiving details ──
+    // ── Ghana: this branch's OWN manual MoMo receiving details ──
     // Set directly by the branch's super admin (see GatewayService
-    // .setGhManualMomo). These are the super admin's OWN MoMoPay merchant
-    // details, shown to Ghanaian users as the manual MoMo deposit option on
-    // the deposit page (HolyStar-style: pay via *170# MoMoPay, submit the
-    // 11-digit Transaction ID + receipt). They are NOT a platform gateway
-    // choice, so unlike ghGateway they need no site-owner approval, and
-    // setting them does NOT change ghGateway — manual MoMo is an ADDITIONAL
-    // deposit option alongside the gateway checkout. All three are null
-    // when the super admin has not set them, and the manual option is
-    // hidden from users until all three are present.
+    // .setGhManualMomo). These are the super admin's OWN MoMo receiving
+    // details — number, name, network — shown to Ghanaian users as the
+    // manual MoMo deposit option on the deposit page (v258 spec: the user
+    // sends MoMo direct to the shown number, then submits the receipt
+    // screenshot + amount sent + their name; the Transaction ID is
+    // optional and the SA verifies from the screenshot). They are NOT a
+    // platform gateway choice, so unlike ghGateway they need no site-owner
+    // approval, and setting them does NOT change ghGateway — manual MoMo
+    // is an ADDITIONAL deposit option alongside the gateway checkout.
+    // All three NEW fields are null when the super admin has not set
+    // them, and the manual option is hidden from users until all three
+    // are present. The old MoMoPay merchant columns below are kept for
+    // existing data (v179) and no longer gate anything.
     // Nullable columns only, so ddl-auto=update adds them safely.
+    @Column(name = "gh_manual_momo_number", length = 50)
+    private String ghManualMomoNumber;
+
+    @Column(name = "gh_manual_momo_name", length = 100)
+    private String ghManualMomoName;
+
+    @Column(name = "gh_manual_momo_network", length = 20)
+    private String ghManualMomoNetwork;
+
+    // ── Legacy v179 MoMoPay merchant columns (kept, no longer used) ──
     @Column(name = "gh_manual_momo_merchant_id", length = 50)
     private String ghManualMomoMerchantId;
 

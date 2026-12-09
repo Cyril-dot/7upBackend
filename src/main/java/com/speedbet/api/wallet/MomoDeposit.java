@@ -11,22 +11,23 @@ import java.util.UUID;
 
 /**
  * Represents a user-submitted Ghana manual MoMo deposit request
- * (HolyStar-style flow, v179).
+ * (HolyStar-style flow, v179; spec-aligned v258).
  *
- * The user pays externally via *170# MoMoPay &amp; Pay Bill to the branch's
- * MoMoPay merchant ID, then submits the 11-digit MoMo Transaction ID plus a
- * receipt screenshot. The super-admin reviews the proof, verifies the
- * payment, then either APPROVES (credits the wallet) or REJECTS it.
+ * The user sends MoMo direct to the branch's shown number, name and
+ * network, then submits the receipt screenshot + amount sent + their
+ * name. The Transaction ID is OPTIONAL (v258) — the super-admin
+ * verifies the payment from the screenshot and either APPROVES
+ * (credits the wallet) or REJECTS it.
  *
  * Lifecycle:  PENDING → APPROVED | REJECTED
  *
  * Mirrors BankDeposit (Nigeria manual bank transfer) field for field, with
- * GH₵ amounts and a MoMo transaction ID instead of a bank reference.
+ * GH₵ amounts and an optional MoMo transaction ID instead of a bank reference.
  *
  * NOTE on screenshotUrl: same as BankDeposit — the frontend uploads the
- * payment screenshot to ImgBB and sends only the returned link in the JSON
- * body, so TEXT is more than enough here (a hosted URL, not a data-URL).
- * Kept as TEXT for parity and safety.
+ * payment screenshot to Cloudinary (or ImgBB fallback) and sends only the
+ * returned link in the JSON body, so TEXT is more than enough here (a hosted
+ * URL, not a data-URL). Kept as TEXT for parity and safety.
  */
 @Entity
 @Table(
@@ -51,8 +52,9 @@ public class MomoDeposit {
 
     // ── Payment proof fields ─────────────────────────────────────────────────
 
-    /** 11-digit MoMo Transaction ID from the *170# payment */
-    @Column(name = "transaction_id", nullable = false, length = 32)
+    /** MoMo Transaction ID, when the user has one — OPTIONAL since v258.
+     *  Blank means the SA verifies from the screenshot alone. */
+    @Column(name = "transaction_id", nullable = true, length = 32)
     private String transactionId;
 
     /** Amount the user claims to have sent (GH₵) */

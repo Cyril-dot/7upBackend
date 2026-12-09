@@ -257,10 +257,10 @@ public class SuperAdminGatewayController {
     }
 
     /**
-     * Direct set of the branch's Ghana MANUAL MoMo (MoMoPay) details
-     * (merchant ID, merchant name, account name). Unlike the gateway
-     * request above, this is NOT owner-approved: the details are the super
-     * admin's own receiving merchant, and they go live on the Ghanaian
+     * Direct set of the branch's Ghana MANUAL MoMo receiving details
+     * (v258: MoMo number, name, network). Unlike the gateway request
+     * above, this is NOT owner-approved: the details are the super
+     * admin's own receiving number, and they go live on the Ghanaian
      * deposit page immediately as an extra deposit option next to the
      * gateway checkout. Plain ADMINs and the site owner are refused by
      * requireSuperAdmin.
@@ -271,7 +271,7 @@ public class SuperAdminGatewayController {
             @RequestBody Map<String, String> req) {
         requireSuperAdmin(actor);
         var saved = gatewayService.setGhManualMomo(actor,
-                req.get("merchantId"), req.get("merchantName"), req.get("accountName"));
+                req.get("number"), req.get("name"), req.get("network"));
         var out = new LinkedHashMap<String, Object>();
         out.put("ghManualMomo", saved);
         return ResponseEntity.ok(ApiResponse.ok(out,
@@ -292,6 +292,6 @@ public class SuperAdminGatewayController {
         var saved = gatewayService.setGhManualMomoEnabled(actor, enabled);
         return ResponseEntity.ok(ApiResponse.ok(saved,
                 enabled ? "Manual MoMo is ON for your branch — Ghanaian users see it as an extra deposit option."
-                        : "Manual MoMo is OFF for your branch — Ghanaian users no longer see it. Your merchant details are saved."));
+                        : "Manual MoMo is OFF for your branch — Ghanaian users no longer see it. Your MoMo details are saved."));
     }
 }

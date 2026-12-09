@@ -13,23 +13,32 @@ public class MomoDepositDtos {
     @Getter @Setter
     public static class SubmitRequest {
 
-        @NotBlank(message = "Transaction ID is required")
-        @Pattern(regexp = "\\d{11}", message = "Transaction ID must be 11 numbers")
+        // v258: the Transaction ID is OPTIONAL — Chuks's spec lists only
+        // screenshot + amount sent + sender name. The SA verifies from the
+        // screenshot; a TxID is only a bonus when the user has one.
+        @Size(max = 32)
         private String transactionId;
 
         @NotNull(message = "Amount sent is required")
         @DecimalMin(value = "1.00", message = "Amount sent must be positive")
         private BigDecimal ghsAmountSent;
 
-        @NotNull(message = "Expected credit amount is required")
+        // v258: optional — the server defaults it to ghsAmountSent when
+        // absent. Kept (not dropped) because the SA queue's approve
+        // prefill reads it.
         @DecimalMin(value = "1.00", message = "Expected credit must be positive")
         private BigDecimal expectedGhsCredit;
 
+        // v258: REQUIRED — the SA matches the payment by the sender's name.
+        @NotBlank(message = "Your name is required")
         @Size(max = 256)
-        private String senderName;          // optional
+        private String senderName;
 
+        // v258: REQUIRED — the receipt screenshot is the proof the SA
+        // verifies against (hosted URL, uploaded by the browser first).
+        @NotBlank(message = "Payment receipt is required")
         @Size(max = 2000000, message = "Screenshot is too large")
-        private String screenshotUrl;       // optional (hosted URL)
+        private String screenshotUrl;
 
         @Size(max = 1000)
         private String userNote;            // optional
