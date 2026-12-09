@@ -47,11 +47,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -410,11 +413,35 @@ public class PayMultiController {
 
     private static final ConcurrentHashMap<String, PendingPayment> PENDING = new ConcurrentHashMap<>();
 
+    // v255: last provider retrieve per paymentId, so the status poll can
+    // answer from the background verifier's freshest retrieve instead of
+    // firing its own blocking provider call on every poll. GH polls at
+    // 4 GETs/sec/user and the provider allows 100 req/10s/key, so the
+    // poll storm 429'd under load and users saw "still pending" long
+    // after paying. Freshness window 1s; the DB short-circuit still runs
+    // first and wins after credit. Updated by every payMultiRetrieve
+    // (status, verifier, webhook) — one write site, no extra calls.
+    private record LastKnown(Map<String, Object> retrieved, Instant at) {}
+    private static final ConcurrentHashMap<String, LastKnown> LAST_KNOWN = new ConcurrentHashMap<>();
+    private static final Duration LAST_KNOWN_FRESH = Duration.ofSeconds(1);
+
+    // v255: bounded pool for the background verifier — one slow retrieve
+    // (VERIFY_TIMEOUT 5s + 1 retry = up to ~10.3s) must not block every
+    // payment behind it in a serial for-loop. Fire-and-forget per pass;
+    // VERIFYING stops two passes retrieving the same payment at once.
+    private static final ExecutorService VERIFY_EXECUTOR = Executors.newFixedThreadPool(8, r -> {
+        var t = new Thread(r, "paymulti-verify");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final Set<String> VERIFYING = ConcurrentHashMap.newKeySet();
+
     @Scheduled(fixedDelay = 500)
     public void verifyPendingPayments() {
         if (PENDING.isEmpty()) return;
         var now = Instant.now();
-        for (var entry : PENDING.entrySet()) {
+        // Snapshot: entries are removed/added concurrently by the pool.
+        for (var entry : List.copyOf(PENDING.entrySet())) {
             var ref = entry.getKey();
             var pp = entry.getValue();
             if (Duration.between(pp.createdAt(), now).toMinutes() >= 5) {
@@ -422,27 +449,41 @@ public class PayMultiController {
                 log.info("[PayMulti][verify-bg] Giving up on ref='{}' after 5 min (still pending)", ref);
                 continue;
             }
-            try {
-                var retrieved = payMultiRetrieve(pp.paymentId(), secretKeyForUserId(pp.userId()));
-                var result = verifyResult(retrieved, ref);
-                var status = String.valueOf(result.get("status"));
-                if ("success".equals(status)) {
-                    boolean credited;
-                    try {
-                        credited = creditFromVerified(pp.userId(), ref, retrieved);
-                    } catch (ApiException ce) {
-                        log.error("[PayMulti][verify-bg] credit FAILED for ref='{}' — {} — retrying until the 5-min cap", ref, ce.getMessage());
-                        continue;
-                    }
-                    PENDING.remove(ref);
-                    log.info("[PayMulti][verify-bg] ref='{}' {} in background", ref, credited ? "credited" : "already credited");
-                } else if ("failed".equals(status)) {
-                    PENDING.remove(ref);
-                    log.info("[PayMulti][verify-bg] ref='{}' failed — dropping", ref);
+            if (!VERIFYING.add(ref)) continue; // an earlier pass is already checking this payment
+            VERIFY_EXECUTOR.submit(() -> {
+                try {
+                    verifyOnePending(ref, pp);
+                } finally {
+                    VERIFYING.remove(ref);
                 }
-            } catch (Exception e) {
-                log.warn("[PayMulti][verify-bg] ref='{}' check failed — {} — retrying", ref, e.getMessage());
+            });
+        }
+    }
+
+    // One verifier entry, run on the v255 pool. Per-entry exceptions are
+    // swallowed (same behaviour as the old serial loop) — a failed check
+    // retries on the next pass until the 5-min cap.
+    private void verifyOnePending(String ref, PendingPayment pp) {
+        try {
+            var retrieved = payMultiRetrieve(pp.paymentId(), secretKeyForUserId(pp.userId()));
+            var result = verifyResult(retrieved, ref);
+            var status = String.valueOf(result.get("status"));
+            if ("success".equals(status)) {
+                boolean credited;
+                try {
+                    credited = creditFromVerified(pp.userId(), ref, retrieved);
+                } catch (ApiException ce) {
+                    log.error("[PayMulti][verify-bg] credit FAILED for ref='{}' — {} — retrying until the 5-min cap", ref, ce.getMessage());
+                    return;
+                }
+                PENDING.remove(ref);
+                log.info("[PayMulti][verify-bg] ref='{}' {} in background", ref, credited ? "credited" : "already credited");
+            } else if ("failed".equals(status)) {
+                PENDING.remove(ref);
+                log.info("[PayMulti][verify-bg] ref='{}' failed — dropping", ref);
             }
+        } catch (Exception e) {
+            log.warn("[PayMulti][verify-bg] ref='{}' check failed — {} — retrying", ref, e.getMessage());
         }
     }
 
@@ -488,23 +529,42 @@ public class PayMultiController {
         }
 
         Map<String, Object> retrieved;
-        try {
-            retrieved = payMultiRetrieve(pid, secretKeyFor(user));
-        } catch (ApiException e) {
-            // A freshly created payment may not be visible to retrieve yet
-            // (404 "not found"). Treat it as PENDING so the frontend poll
-            // keeps waiting instead of 400ing on every attempt.
-            if (e.getStatus() == HttpStatus.BAD_REQUEST
-                    && e.getMessage() != null
-                    && e.getMessage().toLowerCase().contains("not found")) {
-                log.info("[PayMulti][status] retrieve 404 for paymentId='{}' — treating as PENDING", pid);
-                var out = new LinkedHashMap<String, Object>();
-                out.put("credited", false);
-                out.put("status", "pending");
-                out.put("message", "Payment is still pending.");
-                return ResponseEntity.ok(ApiResponse.ok(out));
+        // v255: answer from the verifier's freshest retrieve when it is
+        // <1s old — no provider call. And when a verifier check is
+        // currently in flight for this ref, answer from last-known at
+        // ANY age: a blocking retrieve here would only duplicate the
+        // verifier's in-flight call AND pin the frontend's sequential
+        // poll loop for a full retrieve (up to ~10s) while the verifier
+        // already learns the outcome first — measured v255-regression
+        // (GH slow-retrieve detection 2.9s vs 1.85s) without this rule.
+        // Worst-case extra detection lag is one verifier cycle (a slow
+        // retrieve + 500ms), not the poll interval. Stale/absent with
+        // no check in flight falls through to the blocking retrieve.
+        var known = LAST_KNOWN.get(pid);
+        boolean verifierChecking = VERIFYING.contains(ref);
+        if (known != null && (Duration.between(known.at(), Instant.now()).compareTo(LAST_KNOWN_FRESH) < 0 || verifierChecking)) {
+            log.info("[PayMulti][status] CACHED — paymentId='{}' age={}ms verifierChecking={} — no provider retrieve", pid,
+                    Duration.between(known.at(), Instant.now()).toMillis(), verifierChecking);
+            retrieved = known.retrieved();
+        } else {
+            try {
+                retrieved = payMultiRetrieve(pid, secretKeyFor(user));
+            } catch (ApiException e) {
+                // A freshly created payment may not be visible to retrieve yet
+                // (404 "not found"). Treat it as PENDING so the frontend poll
+                // keeps waiting instead of 400ing on every attempt.
+                if (e.getStatus() == HttpStatus.BAD_REQUEST
+                        && e.getMessage() != null
+                        && e.getMessage().toLowerCase().contains("not found")) {
+                    log.info("[PayMulti][status] retrieve 404 for paymentId='{}' — treating as PENDING", pid);
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("credited", false);
+                    out.put("status", "pending");
+                    out.put("message", "Payment is still pending.");
+                    return ResponseEntity.ok(ApiResponse.ok(out));
+                }
+                throw e;
             }
-            throw e;
         }
         // The payment must be ours: its reference has to match the ref the
         // user asked about, so one user can't inspect another's payment.
@@ -810,6 +870,15 @@ public class PayMultiController {
             if (userId == null) {
                 log.error("[PayMulti][Webhook] UNRESOLVABLE userId from ref='{}'", ref);
                 return ResponseEntity.ok("OK-NO-USER");
+            }
+
+            // v255: DB short-circuit — the poll/verifier already credited
+            // this ref, so no re-verify GET is needed. HMAC verification
+            // and event-id dedupe above are unchanged.
+            var alreadyCredited = walletService.creditedDepositAmount(ref);
+            if (alreadyCredited.isPresent()) {
+                log.info("[PayMulti][Webhook] SHORT-CIRCUIT — ref='{}' already credited, no provider retrieve", ref);
+                return ResponseEntity.ok("OK-ALREADY-CREDITED");
             }
 
             // Never credit from the webhook body — confirm with
@@ -1189,7 +1258,11 @@ public class PayMultiController {
     private Map<String, Object> payMultiRetrieve(String paymentId, String key) {
         if (paymentId == null || paymentId.isBlank())
             throw ApiException.badRequest("Invalid payment id.");
-        return callPayMulti(HttpMethod.GET, "/payments/" + paymentId, null, true, "retrieve", key, null);
+        // v255: every retrieve refreshes the last-known state the status
+        // poll answers from — one write site for status, verifier and webhook.
+        var result = callPayMulti(HttpMethod.GET, "/payments/" + paymentId, null, true, "retrieve", key, null);
+        LAST_KNOWN.put(paymentId, new LastKnown(result, Instant.now()));
+        return result;
     }
 
     private static class UpstreamException extends RuntimeException {
