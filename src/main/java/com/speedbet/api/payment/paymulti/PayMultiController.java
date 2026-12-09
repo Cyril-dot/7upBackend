@@ -1336,7 +1336,6 @@ public class PayMultiController {
         return ref != null ? String.valueOf(ref) : null;
     }
 
-    @SuppressWarnings("unchecked")
     /** Minor-unit money field (kobo/pesewas) → major units, or null when absent. */
     @SuppressWarnings("unchecked")
     private BigDecimal extractMinorMoney(Map<String, Object> response, String key) {
