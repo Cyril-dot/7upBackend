@@ -13,9 +13,10 @@ import java.util.UUID;
  * Represents a user-submitted Ghana manual MoMo deposit request
  * (HolyStar-style flow, v179; spec-aligned v258).
  *
- * The user sends MoMo direct to the branch's shown number, name and
- * network, then submits the receipt screenshot + amount sent + their
- * name. The Transaction ID is OPTIONAL (v258) — the super-admin
+ * The user either sends MoMo direct to the branch's shown number, name
+ * and network, or pays the branch merchant code via *170# (v262), then
+ * submits the receipt screenshot + amount sent + their name. The
+ * Transaction ID is OPTIONAL (v258) — the super-admin
  * verifies the payment from the screenshot and either APPROVES
  * (credits the wallet) or REJECTS it.
  *
@@ -80,6 +81,11 @@ public class MomoDeposit {
     /** Optional free-text note from the user */
     @Column(name = "user_note", length = 1000)
     private String userNote;
+
+    /** Which manual receiving option was paid: NUMBER or MERCHANT_CODE.
+     *  Nullable for rows submitted before v262. */
+    @Column(name = "manual_option", length = 20)
+    private String manualOption;
 
     // ── Status ───────────────────────────────────────────────────────────────
 

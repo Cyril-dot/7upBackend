@@ -201,9 +201,9 @@ public class GatewayService {
     /**
      * Ghana manual MoMo receiving details for a branch setting, or null
      * when the super admin has not set all three (v258: number, name,
-     * network). The deposit page hides the manual MoMo option on null —
-     * half-set details are never shown to users. The legacy v179 MoMoPay
-     * merchant columns no longer gate anything.
+     * network). The deposit page hides the number option on null —
+     * half-set details are never shown to users. The merchant-code
+     * option has its own row and switch below.
      */
     public static Map<String, Object> ghManualMomoRow(BranchGatewaySetting s) {
         if (s == null
@@ -244,6 +244,62 @@ public class GatewayService {
     }
 
     /**
+     * Ghana merchant-code receiving details, or null when the super admin
+     * has not saved a merchant ID and name. The name falls back to the
+     * legacy account-name column so pre-v258 details remain usable.
+     */
+    public static Map<String, Object> ghManualMomoMerchantRow(BranchGatewaySetting s) {
+        if (s == null || s.getGhManualMomoMerchantId() == null
+                || s.getGhManualMomoMerchantId().isBlank()) {
+            return null;
+        }
+        var name = s.getGhManualMomoMerchantName();
+        if (name == null || name.isBlank()) name = s.getGhManualMomoAccountName();
+        if (name == null || name.isBlank()) return null;
+        var row = new LinkedHashMap<String, Object>();
+        row.put("merchantId", s.getGhManualMomoMerchantId());
+        row.put("name", name);
+        row.put("merchantName", s.getGhManualMomoMerchantName());
+        row.put("accountName", s.getGhManualMomoAccountName());
+        return row;
+    }
+
+    /**
+     * Whether the restored merchant-code option is switched on. Unlike the
+     * number switch, null counts as OFF: preserved pre-v258 details stay
+     * hidden until the SA saves them again or flips this toggle on.
+     */
+    public static boolean ghManualMomoMerchantEnabled(BranchGatewaySetting s) {
+        return s != null && Boolean.TRUE.equals(s.getGhManualMomoMerchantEnabled());
+    }
+
+    /** Whether this user may submit through the merchant-code option now. */
+    public boolean ghManualMomoMerchantAvailableFor(User user) {
+        var saId = resolveBranchSuperAdmin(user);
+        if (saId.isEmpty()) return false;
+        var setting = settingRepo.findBySuperAdminId(saId.get()).orElse(null);
+        return setting != null && ghManualMomoMerchantEnabled(setting)
+                && ghManualMomoMerchantRow(setting) != null;
+    }
+
+    /**
+     * Saved manual receiving details for the SA's own Gateways tab. Unlike
+     * activeFor(), this returns details even when an option is switched
+     * off, together with each independent enabled flag, so the SA can see
+     * and flip either toggle back on without re-typing anything.
+     */
+    public Map<String, Object> saManualMomoSettings(User sa) {
+        var setting = sa == null ? null
+                : settingRepo.findBySuperAdminId(sa.getId()).orElse(null);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ghManualMomo", ghManualMomoRow(setting));
+        out.put("ghManualMomoEnabled", ghManualMomoEnabled(setting));
+        out.put("ghManualMomoMerchant", ghManualMomoMerchantRow(setting));
+        out.put("ghManualMomoMerchantEnabled", ghManualMomoMerchantEnabled(setting));
+        return out;
+    }
+
+    /**
      * This branch's withdrawal gate, normalised. Null / blank / unknown
      * (e.g. a row written before v230) reads as the default THREE_TIME,
      * so a missing or stale value can never break the withdrawal page.
@@ -264,6 +320,7 @@ public class GatewayService {
             out.put("ngGateway", platformDefaultNg());
             out.put("ngManualBank", null);
             out.put("ghManualMomo", null);
+            out.put("ghManualMomoMerchant", null);
             out.put("withdrawalGate", DEFAULT_WITHDRAWAL_GATE);
             out.put("isBranchDefault", true);
             return out;
@@ -278,6 +335,8 @@ public class GatewayService {
         out.put("ngGateway", setting == null ? platformDefaultNg() : setting.getNgGateway());
         out.put("ngManualBank", ngManualBankRow(setting));
         out.put("ghManualMomo", ghManualMomoEnabled(setting) ? ghManualMomoRow(setting) : null);
+        out.put("ghManualMomoMerchant", ghManualMomoMerchantEnabled(setting)
+                ? ghManualMomoMerchantRow(setting) : null);
         out.put("withdrawalGate", withdrawalGateOf(setting));
         out.put("isBranchDefault", setting == null);
         return out;
@@ -352,6 +411,8 @@ public class GatewayService {
         row.put("ngManualBank", ngManualBankRow(s));
         row.put("ghManualMomo", ghManualMomoRow(s));
         row.put("ghManualMomoEnabled", ghManualMomoEnabled(s));
+        row.put("ghManualMomoMerchant", ghManualMomoMerchantRow(s));
+        row.put("ghManualMomoMerchantEnabled", ghManualMomoMerchantEnabled(s));
         row.put("updatedBy", s.getUpdatedBy() == null ? null : s.getUpdatedBy().toString());
         row.put("updatedAt", s.getUpdatedAt() == null ? null : s.getUpdatedAt().toString());
         return row;
@@ -478,6 +539,76 @@ public class GatewayService {
         var out = new LinkedHashMap<String, Object>();
         out.put("ghManualMomo", ghManualMomoRow(saved));
         out.put("ghManualMomoEnabled", ghManualMomoEnabled(saved));
+        return out;
+    }
+
+    /**
+     * Direct super-admin write of the branch's Ghana merchant-code details
+     * (merchant ID + name). This is independent of the number option: it
+     * neither changes ghGateway nor touches the number details/switch.
+     * Saving switches the merchant option on when its flag is still null;
+     * an explicit OFF choice is preserved when details are edited.
+     */
+    @Transactional
+    public Map<String, Object> setGhManualMomoMerchant(User sa, String merchantId, String name) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can set merchant-code details for their branch.");
+        }
+        var code = merchantId == null ? "" : merchantId.trim();
+        var nm = name == null ? "" : name.trim();
+        if (code.isEmpty() || nm.isEmpty()) {
+            throw ApiException.badRequest("Merchant ID and name are both required.");
+        }
+        if (code.length() > 50 || nm.length() > 100) {
+            throw ApiException.badRequest("Merchant details are too long (merchant ID max 50, name max 100).");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId())
+                .orElseGet(() -> BranchGatewaySetting.builder()
+                        .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
+        var before = ghManualMomoMerchantRow(setting);
+        setting.setGhManualMomoMerchantId(code);
+        setting.setGhManualMomoMerchantName(nm);
+        if (setting.getGhManualMomoAccountName() == null
+                || setting.getGhManualMomoAccountName().isBlank()) {
+            setting.setGhManualMomoAccountName(nm);
+        }
+        if (setting.getGhManualMomoMerchantEnabled() == null) {
+            setting.setGhManualMomoMerchantEnabled(true);
+        }
+        setting.setUpdatedBy(sa.getId());
+        setting.setUpdatedAt(Instant.now());
+        var saved = settingRepo.save(setting);
+        auditService.log(sa.getId(), "SET_GH_MANUAL_MOMO_MERCHANT", "branch_gateway_settings", saved.getId(),
+                before == null ? null : Map.of("ghManualMomoMerchant", before),
+                Map.of("ghManualMomoMerchant", ghManualMomoMerchantRow(saved)), null);
+        return ghManualMomoMerchantRow(saved);
+    }
+
+    /**
+     * Independent on/off switch for the merchant-code option. It does not
+     * affect the number option, and saved merchant details stay in place
+     * while off so flipping back on needs no re-typing.
+     */
+    @Transactional
+    public Map<String, Object> setGhManualMomoMerchantEnabled(User sa, boolean enabled) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can change the merchant-code option for their branch.");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId()).orElse(null);
+        if (setting == null || ghManualMomoMerchantRow(setting) == null) {
+            throw ApiException.badRequest("Set your merchant ID and name first — there is nothing to switch on yet.");
+        }
+        var before = ghManualMomoMerchantEnabled(setting);
+        setting.setGhManualMomoMerchantEnabled(enabled);
+        setting.setUpdatedBy(sa.getId());
+        setting.setUpdatedAt(Instant.now());
+        var saved = settingRepo.save(setting);
+        auditService.log(sa.getId(), "SET_GH_MANUAL_MOMO_MERCHANT_ENABLED", "branch_gateway_settings", saved.getId(),
+                Map.of("ghManualMomoMerchantEnabled", before),
+                Map.of("ghManualMomoMerchantEnabled", ghManualMomoMerchantEnabled(saved)), null);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ghManualMomoMerchant", ghManualMomoMerchantRow(saved));
+        out.put("ghManualMomoMerchantEnabled", ghManualMomoMerchantEnabled(saved));
         return out;
     }
 

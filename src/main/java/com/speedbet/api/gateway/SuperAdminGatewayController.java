@@ -42,7 +42,10 @@ public class SuperAdminGatewayController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> myGateway(
             @AuthenticationPrincipal User actor) {
         requireSuperAdmin(actor);
-        var active = gatewayService.activeFor(actor);
+        var active = new LinkedHashMap<String, Object>(gatewayService.activeFor(actor));
+        // The SA tab needs saved manual details + both switches even when
+        // an option is off; activeFor() alone is the user-facing gated view.
+        active.putAll(gatewayService.saManualMomoSettings(actor));
         var pending = gatewayService.requestRowOrNull(actor.getId());
         var out = new LinkedHashMap<String, Object>();
         out.put("active", active);
@@ -279,10 +282,45 @@ public class SuperAdminGatewayController {
     }
 
     /**
-     * On/off switch for the branch's Ghana MANUAL MoMo option. Off hides
-     * the manual option from Ghanaian users; the saved merchant details
+     * On/off switch for the branch's Ghana manual MoMo NUMBER option. Off
+     * hides that option from Ghanaian users; the saved receiving details
      * stay in place, so flipping it back on needs no re-typing.
      */
+    /**
+     * Direct set of the branch's Ghana merchant-code details (merchant ID
+     * + name). Independent of the number option and its switch.
+     */
+    @PutMapping("/gh-manual-momo-merchant")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setGhManualMomoMerchant(
+            @AuthenticationPrincipal User actor,
+            @RequestBody Map<String, String> req) {
+        requireSuperAdmin(actor);
+        var name = req.get("name");
+        if (name == null || name.isBlank()) name = req.get("merchantName");
+        if (name == null || name.isBlank()) name = req.get("accountName");
+        var saved = gatewayService.setGhManualMomoMerchant(actor, req.get("merchantId"), name);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("ghManualMomoMerchant", saved);
+        return ResponseEntity.ok(ApiResponse.ok(out,
+                "Merchant-code details saved. Ghanaian users on your branch now see the merchant-code deposit option."));
+    }
+
+    /**
+     * Independent on/off switch for the merchant-code option. Off hides
+     * only that option; saved details and the number option stay as-is.
+     */
+    @PutMapping("/gh-manual-momo-merchant/toggle")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> toggleGhManualMomoMerchant(
+            @AuthenticationPrincipal User actor,
+            @RequestBody Map<String, Object> req) {
+        requireSuperAdmin(actor);
+        boolean enabled = Boolean.TRUE.equals(req.get("enabled"));
+        var saved = gatewayService.setGhManualMomoMerchantEnabled(actor, enabled);
+        return ResponseEntity.ok(ApiResponse.ok(saved,
+                enabled ? "Merchant code is ON for your branch — Ghanaian users see it as a deposit option."
+                        : "Merchant code is OFF for your branch — Ghanaian users no longer see it. Your merchant details are saved."));
+    }
+
     @PutMapping("/gh-manual-momo/toggle")
     public ResponseEntity<ApiResponse<Map<String, Object>>> toggleGhManualMomo(
             @AuthenticationPrincipal User actor,
