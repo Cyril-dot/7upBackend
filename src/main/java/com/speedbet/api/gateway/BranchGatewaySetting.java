@@ -90,8 +90,9 @@ public class BranchGatewaySetting {
     // is an ADDITIONAL deposit option alongside the gateway checkout.
     // All three NEW fields are null when the super admin has not set
     // them, and the manual option is hidden from users until all three
-    // are present. The old MoMoPay merchant columns below are kept for
-    // existing data (v179) and no longer gate anything.
+    // are present. The MoMoPay merchant columns below are the separate
+    // merchant-code option restored in v262; the two options have
+    // independent on/off switches.
     // Nullable columns only, so ddl-auto=update adds them safely.
     @Column(name = "gh_manual_momo_number", length = 50)
     private String ghManualMomoNumber;
@@ -102,7 +103,12 @@ public class BranchGatewaySetting {
     @Column(name = "gh_manual_momo_network", length = 20)
     private String ghManualMomoNetwork;
 
-    // ── Legacy v179 MoMoPay merchant columns (kept, no longer used) ──
+    // ── Ghana merchant-code (MoMoPay) receiving details ─────────────
+    // The original v179 manual option, restored in v262 alongside the
+    // number option. Existing merchant details were preserved when v258
+    // introduced number + name + network, so an SA who saved them before
+    // finds them prefilled. The v262 form edits merchant ID + name;
+    // accountName is retained as the legacy fallback name.
     @Column(name = "gh_manual_momo_merchant_id", length = 50)
     private String ghManualMomoMerchantId;
 
@@ -112,9 +118,16 @@ public class BranchGatewaySetting {
     @Column(name = "gh_manual_momo_account_name", length = 100)
     private String ghManualMomoAccountName;
 
+    // Independent merchant-code switch. Null means the SA has not used
+    // the restored toggle yet and counts as OFF, so preserved legacy
+    // details do not suddenly go live before the SA chooses to use them.
+    // Saving merchant details switches it on when still null.
+    @Column(name = "gh_manual_momo_merchant_enabled")
+    private Boolean ghManualMomoMerchantEnabled;
+
     // ── Ghana manual MoMo on/off switch ──
-    // The super admin can flip the manual MoMo option off without deleting
-    // their merchant details: when false, the deposit page hides the manual
+    // The super admin can flip the number option off without deleting
+    // their receiving details: when false, the deposit page hides it
     // option but the SA panel still shows the saved details. Null = enabled
     // (branches that set details before this switch existed stay live).
     @Column(name = "gh_manual_momo_enabled")

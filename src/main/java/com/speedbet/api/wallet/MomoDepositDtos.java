@@ -42,6 +42,12 @@ public class MomoDepositDtos {
 
         @Size(max = 1000)
         private String userNote;            // optional
+
+        // v262: which independent manual receiving option the user paid:
+        // NUMBER (default for older clients) or MERCHANT_CODE. The server
+        // gates the submit against that option's own details + switch.
+        @Size(max = 20)
+        private String manualOption;
     }
 
     // ── Admin approves ────────────────────────────────────────────────────────
@@ -79,6 +85,7 @@ public class MomoDepositDtos {
         private String        screenshotUrl;
         private boolean       hasScreenshot;
         private String        userNote;
+        private String        manualOption;
         private MomoDepositStatus status;
         private UUID          reviewedBy;
         private Instant       reviewedAt;
@@ -113,6 +120,7 @@ public class MomoDepositDtos {
                     .screenshotUrl(includeScreenshot ? d.getScreenshotUrl() : null)
                     .hasScreenshot(d.getScreenshotUrl() != null && !d.getScreenshotUrl().isBlank())
                     .userNote(d.getUserNote())
+                    .manualOption(d.getManualOption())
                     .status(d.getStatus())
                     .reviewedBy(d.getReviewedBy())
                     .reviewedAt(d.getReviewedAt())

@@ -70,12 +70,25 @@ public class MomoDepositService {
         // MoMo submissions server-side too — unlike the older bank-deposit
         // submit, which the page alone blocks.
         gatewayService.requireDepositsEnabled(user);
-        // v258: the branch must actually offer manual MoMo right now —
-        // receiving details set AND the option switched on. A direct API
-        // submit cannot bypass a switched-off or unset option.
-        if (!gatewayService.ghManualMomoAvailableFor(user)) {
-            throw ApiException.badRequest(
-                    "Manual MoMo is not available for your branch right now.");
+        // v262: number and merchant code are independent options. The
+        // submit names which one was paid (older clients default to the
+        // number option), and the server gates against that option's own
+        // saved details + switch. A direct API submit cannot bypass a
+        // switched-off or unset option by naming the other one.
+        var manualOption = req.getManualOption() == null ? ""
+                : req.getManualOption().trim().toUpperCase();
+        if (manualOption.isEmpty()) manualOption = "NUMBER";
+        if (!manualOption.equals("NUMBER") && !manualOption.equals("MERCHANT_CODE")) {
+            throw ApiException.badRequest("Manual deposit option must be NUMBER or MERCHANT_CODE.");
+        }
+        boolean merchantCode = manualOption.equals("MERCHANT_CODE");
+        boolean available = merchantCode
+                ? gatewayService.ghManualMomoMerchantAvailableFor(user)
+                : gatewayService.ghManualMomoAvailableFor(user);
+        if (!available) {
+            throw ApiException.badRequest(merchantCode
+                    ? "Merchant code is not available for your branch right now."
+                    : "Manual MoMo is not available for your branch right now.");
         }
         // v258: duplicate Transaction ID check ONLY when a TxID was
         // supplied. A blank TxID means the SA verifies from the screenshot
@@ -114,6 +127,7 @@ public class MomoDepositService {
                 .senderName(req.getSenderName())
                 .screenshotUrl(req.getScreenshotUrl())
                 .userNote(req.getUserNote())
+                .manualOption(manualOption)
                 .status(MomoDepositStatus.PENDING)
                 .build();
         return repo.save(deposit);
@@ -146,6 +160,7 @@ public class MomoDepositService {
                         "depositId",         deposit.getId().toString(),
                         "transactionId",     deposit.getTransactionId() == null ? "" : deposit.getTransactionId(),
                         "ghsAmountSent",     deposit.getGhsAmountSent().toPlainString(),
+                        "manualOption",      deposit.getManualOption() == null ? "NUMBER" : deposit.getManualOption(),
                         "approvedBy",        adminId.toString()
                 )
         );
