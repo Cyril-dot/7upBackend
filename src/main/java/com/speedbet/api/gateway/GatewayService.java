@@ -66,8 +66,8 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "CEDILINK", "DUOSEND", "PAYMULTI");
-    public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE", "PAYMULTI");
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "CEDILINK", "DUOSEND", "VELORA");
+    public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
     // number — MTN, Telecel, AirtelTigo, G-Money. Stored uppercase; the
@@ -85,7 +85,7 @@ public class GatewayService {
     private final AuditService auditService;
 
     // v255: branch-resolution cache. resolveBranchSuperAdmin is 2–3
-    // uncached DB lookups and ran on every PayMulti init (x2), every
+    // uncached DB lookups and ran on every gateway init (x2), every
     // status poll and every verifier entry. Present results only, 60s
     // TTL — branch assignment is set once (referral codes are once-only,
     // 409 on re-set; createdByAdminId never changes) and never
@@ -118,14 +118,14 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, CEDILINK, DUOSEND, PAYMULTI.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, CEDILINK, DUOSEND, VELORA.");
         return v;
     }
 
     private String requireNg(String ng) {
         if (ng == null || ng.isBlank()) throw ApiException.badRequest("A Nigeria gateway is required.");
         var v = ng.trim().toUpperCase();
-        if (!ALLOWED_NG.contains(v)) throw ApiException.badRequest("Nigeria gateway must be one of: GMP, KORAPAY, MANUAL, FLUTTERWAVE, PAYMULTI.");
+        if (!ALLOWED_NG.contains(v)) throw ApiException.badRequest("Nigeria gateway must be one of: GMP, KORAPAY, MANUAL, FLUTTERWAVE.");
         return v;
     }
 
@@ -332,7 +332,13 @@ public class GatewayService {
         String gh = setting == null ? platformDefaultGh() : setting.getGhGateway();
         if (!ALLOWED_GH.contains(gh)) gh = platformDefaultGh();
         out.put("ghGateway", gh);
-        out.put("ngGateway", setting == null ? platformDefaultNg() : setting.getNgGateway());
+        // v263: same heal on the Nigeria side — a stored gateway that is
+        // no longer allowed (the removed gateway) falls back to the
+        // platform default instead of returning a dead choice. The stored
+        // row is left untouched; the SA's next toggle overwrites it.
+        String ng = setting == null ? platformDefaultNg() : setting.getNgGateway();
+        if (!ALLOWED_NG.contains(ng)) ng = platformDefaultNg();
+        out.put("ngGateway", ng);
         out.put("ngManualBank", ngManualBankRow(setting));
         out.put("ghManualMomo", ghManualMomoEnabled(setting) ? ghManualMomoRow(setting) : null);
         out.put("ghManualMomoMerchant", ghManualMomoMerchantEnabled(setting)
@@ -1431,280 +1437,246 @@ public class GatewayService {
         return out;
     }
 
-    // ─── PayMultiGateway keys (v252) — mirrors the DuoSend block above ────────
-    // ONE key pair serves BOTH countries (the key decides test/live:
-    // sk_test_ / sk_live_). Branch secret key + webhook secret,
-    // both-or-neither; platform keys the same, set by the site owner.
-    // Resolution order everywhere: branch -> platform DB -> env.
+    // ─── Velora credentials (v263) — mirrors the DuoSend block above ────────
+    // Ghana only (hosted OTP checkout). The merchant secret is the Bearer
+    // auth for initialize/verify AND the HMAC key for the signed callback,
+    // so there is no separate webhook secret; the second half is the
+    // APPROVED DOMAIN sent on every initialize (must be listed under
+    // Allowed domains in the Velora dashboard). Secret + domain are
+    // both-or-neither; platform credentials the same, set by the site
+    // owner. Resolution order everywhere: branch -> platform DB -> env.
 
-    /** Masked branch PayMultiGateway key status only — the values are never returned. */
-    public Map<String, Object> payMultiKeyStatus(UUID saId) {
+    /**
+     * Normalises an approved domain to a bare lowercase hostname: scheme,
+     * path, port and trailing dot are stripped ("https://www.7upsport.com/"
+     * -> "www.7upsport.com"). Returns null when blank; throws when what is
+     * left cannot be a hostname, so a pasted URL with spaces or a bare word
+     * never reaches Velora as the domain.
+     */
+    private static String normalizeVeloraDomain(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        var v = raw.trim().toLowerCase();
+        v = v.replaceFirst("^https?://", "");
+        int slash = v.indexOf('/');
+        if (slash >= 0) v = v.substring(0, slash);
+        int colon = v.indexOf(':');
+        if (colon >= 0) v = v.substring(0, colon);
+        if (v.endsWith(".")) v = v.substring(0, v.length() - 1);
+        if (!v.matches("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")) {
+            throw ApiException.badRequest("Approved domain must be a hostname like www.7upsport.com (no https://, no path).");
+        }
+        return v;
+    }
+
+    /** Masked branch Velora credential status only — the secret is never returned. */
+    public Map<String, Object> veloraKeyStatus(UUID saId) {
         var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
         boolean keySet = setting != null
-                && setting.getPaymultiSecretKey() != null
-                && !setting.getPaymultiSecretKey().isBlank();
-        boolean whSet = setting != null
-                && setting.getPaymultiWebhookSecret() != null
-                && !setting.getPaymultiWebhookSecret().isBlank();
+                && setting.getGhVeloraSecretKey() != null
+                && !setting.getGhVeloraSecretKey().isBlank();
         var out = new LinkedHashMap<String, Object>();
         out.put("secretKeySet", keySet);
-        out.put("secretKeyLast4", keySet ? setting.getPaymultiSecretKeyLast4() : null);
-        out.put("webhookSecretSet", whSet);
-        out.put("webhookSecretLast4", whSet ? setting.getPaymultiWebhookSecretLast4() : null);
-        // v257: the mode the branch key runs in — "test" or "live" —
-        // from the key prefix only. The decrypted value is never
-        // returned or logged; only the mode leaves this method. Test
-        // keys never send a real MoMo prompt, so the SA must be able
-        // to see the mode in the panel.
-        String mode = null;
-        if (keySet) {
-            mode = branchPayMultiSecretKey(saId)
-                    .map(k -> k.startsWith("sk_live_") ? "live" : k.startsWith("sk_test_") ? "test" : "unknown")
-                    .orElse(null);
-        }
-        out.put("secretKeyMode", mode);
+        out.put("secretKeyLast4", keySet ? setting.getGhVeloraSecretKeyLast4() : null);
+        out.put("domain", setting == null ? null : setting.getGhVeloraDomain());
         return out;
     }
 
     /**
-     * Decrypted branch PayMultiGateway keys for the eye toggle in the SA Gateways
+     * Decrypted branch Velora secret for the eye toggle in the SA Gateways
      * tab. Super-admin only, own branch. Audit-logged (set/unset + last4
-     * only — the values are returned to the caller and never logged).
+     * only — the value is returned to the caller and never logged).
      */
-    public Map<String, Object> revealPayMultiKeys(User sa) {
+    public Map<String, Object> revealVeloraKeys(User sa) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
-            throw ApiException.forbidden("Only a super admin can view their branch PayMultiGateway keys.");
+            throw ApiException.forbidden("Only a super admin can view their branch Velora secret.");
         }
         var setting = settingRepo.findBySuperAdminId(sa.getId()).orElse(null);
-        var status = payMultiKeyStatus(sa.getId());
-        auditService.log(sa.getId(), "REVEAL_PAYMULTI_KEYS", "branch_gateway_settings",
+        var status = veloraKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "REVEAL_VELORA_KEYS", "branch_gateway_settings",
                 setting == null ? null : setting.getId(),
                 Map.of("secretKeySet", status.get("secretKeySet"),
                         "secretKeyLast4", String.valueOf(status.get("secretKeyLast4")),
-                        "webhookSecretSet", status.get("webhookSecretSet")),
+                        "domain", String.valueOf(status.get("domain"))),
                 Map.of(), null);
         var out = new LinkedHashMap<String, Object>();
-        out.put("secretKey", branchPayMultiSecretKey(sa.getId()).orElse(null));
-        out.put("webhookSecret", branchPayMultiWebhookSecret(sa.getId()).orElse(null));
+        out.put("secretKey", branchVeloraSecretKey(sa.getId()).orElse(null));
+        out.put("domain", status.get("domain"));
         return out;
     }
 
     /**
-     * Direct super-admin write of their OWN PayMultiGateway credentials for Ghana
+     * Direct super-admin write of their OWN Velora credentials for Ghana
      * deposits on their branch. Blank fields keep their current value;
-     * clear=true wipes both halves back to the platform keys. Values are
-     * encrypted before storage; audit logs carry only set/unset + last4,
-     * never a value. PayMultiGateway needs BOTH halves: the secret key (Bearer
-     * auth) creates intents, and the webhook secret verifies settlement
-     * webhooks (HMAC) — a key without its webhook secret creates payments
-     * that can never settle by webhook, so both-or-neither like CediLink.
+     * clear=true wipes both halves back to the platform credentials. The
+     * secret is encrypted before storage; audit logs carry only
+     * set/unset + last4 + domain, never the secret. Secret and approved
+     * domain are both-or-neither: a secret without its domain (or the
+     * reverse) can never initialize a collection.
      */
     @Transactional
     // v254: evict BEFORE the save runs, so any re-read inside this call
-    // (and every deposit-path read after it) sees the new keys, never a
-    // cached old one. The v246 save-verify re-reads the row directly and
-    // is unaffected by the cache either way.
+    // (and every deposit-path read after it) sees the new credentials,
+    // never a cached old one.
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
-    public Map<String, Object> setPayMultiKeys(User sa, String secretKey, String webhookSecret, boolean clear) {
+    public Map<String, Object> setVeloraKeys(User sa, String secretKey, String domain, boolean clear) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
-            throw ApiException.forbidden("Only a super admin can set PayMultiGateway credentials for their branch.");
+            throw ApiException.forbidden("Only a super admin can set Velora credentials for their branch.");
         }
         var setting = settingRepo.findBySuperAdminId(sa.getId())
                 .orElseGet(() -> BranchGatewaySetting.builder()
                         .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
-        var before = payMultiKeyStatus(sa.getId());
+        var before = veloraKeyStatus(sa.getId());
         if (clear) {
-            setting.setPaymultiSecretKey(null);
-            setting.setPaymultiSecretKeyLast4(null);
-            setting.setPaymultiWebhookSecret(null);
-            setting.setPaymultiWebhookSecretLast4(null);
+            setting.setGhVeloraSecretKey(null);
+            setting.setGhVeloraSecretKeyLast4(null);
+            setting.setGhVeloraDomain(null);
         } else {
             String ks = requireKeySecret();
             boolean touched = false;
             if (secretKey != null && !secretKey.isBlank()) {
                 String v = secretKey.trim();
                 try {
-                    setting.setPaymultiSecretKey(GatewaySecretCrypto.encrypt(v, ks));
+                    setting.setGhVeloraSecretKey(GatewaySecretCrypto.encrypt(v, ks));
                 } catch (Exception e) {
                     throw ApiException.badRequest("Could not store the secret key.");
                 }
-                setting.setPaymultiSecretKeyLast4(v.length() <= 4 ? v : v.substring(v.length() - 4));
+                setting.setGhVeloraSecretKeyLast4(v.length() <= 4 ? v : v.substring(v.length() - 4));
                 touched = true;
             }
-            if (webhookSecret != null && !webhookSecret.isBlank()) {
-                String v = webhookSecret.trim();
-                try {
-                    setting.setPaymultiWebhookSecret(GatewaySecretCrypto.encrypt(v, ks));
-                } catch (Exception e) {
-                    throw ApiException.badRequest("Could not store the webhook secret.");
-                }
-                setting.setPaymultiWebhookSecretLast4(v.length() <= 4 ? v : v.substring(v.length() - 4));
+            var dom = normalizeVeloraDomain(domain);
+            if (dom != null) {
+                setting.setGhVeloraDomain(dom);
                 touched = true;
             }
             if (!touched) {
-                throw ApiException.badRequest("Enter a secret key, a webhook secret, or use Remove to go back to the platform keys.");
+                throw ApiException.badRequest("Enter a secret key, an approved domain, or use Remove to go back to the platform credentials.");
             }
         }
-        boolean finalKey = setting.getPaymultiSecretKey() != null && !setting.getPaymultiSecretKey().isBlank();
-        boolean finalWh = setting.getPaymultiWebhookSecret() != null && !setting.getPaymultiWebhookSecret().isBlank();
-        if (finalKey != finalWh) {
-            throw ApiException.badRequest("Save both the secret key and the webhook secret together — a key without its webhook secret creates payments that can never settle by webhook.");
+        boolean finalKey = setting.getGhVeloraSecretKey() != null && !setting.getGhVeloraSecretKey().isBlank();
+        boolean finalDom = setting.getGhVeloraDomain() != null && !setting.getGhVeloraDomain().isBlank();
+        if (finalKey != finalDom) {
+            throw ApiException.badRequest("Save both the secret key and the approved domain together — Velora needs both to start a collection.");
         }
         setting.setUpdatedBy(sa.getId());
         setting.setUpdatedAt(Instant.now());
         var saved = settingRepo.save(setting);
-        var after = payMultiKeyStatus(sa.getId());
-        auditService.log(sa.getId(), "SET_PAYMULTI_KEYS", "branch_gateway_settings", saved.getId(),
+        var after = veloraKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "SET_VELORA_KEYS", "branch_gateway_settings", saved.getId(),
                 Map.of("secretKeySet", before.get("secretKeySet"),
                         "secretKeyLast4", String.valueOf(before.get("secretKeyLast4")),
-                        "webhookSecretSet", before.get("webhookSecretSet")),
+                        "domain", String.valueOf(before.get("domain"))),
                 Map.of("secretKeySet", after.get("secretKeySet"),
                         "secretKeyLast4", String.valueOf(after.get("secretKeyLast4")),
-                        "webhookSecretSet", after.get("webhookSecretSet")), null);
+                        "domain", String.valueOf(after.get("domain"))), null);
         return after;
     }
 
-    /** Decrypted branch PayMultiGateway secret key, or empty when unset/unreadable. */
-    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
-    // status polls resolve keys every 250ms. Evicted on every key save.
-    // NOTE: Spring does not cache an empty Optional, so an unset key still
-    // reads the row per call; a SET key is the hot path and is cached.
-    @Cacheable(value = "gatewayKeys", key = "'pm-branch-secret:' + #saId")
-    public Optional<String> branchPayMultiSecretKey(UUID saId) {
+    /** Decrypted branch Velora secret, or empty when unset/unreadable. */
+    // v254 pattern: cached 60s in "gatewayKeys", evicted on every save.
+    // Spring does not cache an empty Optional, so an unset secret still
+    // reads the row per call; a SET secret is the hot path and is cached.
+    @Cacheable(value = "gatewayKeys", key = "'vel-branch-secret:' + #saId")
+    public Optional<String> branchVeloraSecretKey(UUID saId) {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
             var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
-            if (setting == null || setting.getPaymultiSecretKey() == null
-                    || setting.getPaymultiSecretKey().isBlank()) return Optional.empty();
-            return Optional.of(GatewaySecretCrypto.decrypt(setting.getPaymultiSecretKey(), gatewayKeySecret));
+            if (setting == null || setting.getGhVeloraSecretKey() == null
+                    || setting.getGhVeloraSecretKey().isBlank()) return Optional.empty();
+            return Optional.of(GatewaySecretCrypto.decrypt(setting.getGhVeloraSecretKey(), gatewayKeySecret));
         } catch (Exception e) {
             return Optional.empty();
         }
     }
 
-    /** Decrypted branch PayMultiGateway webhook secret, or empty when unset/unreadable. */
-    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
-    // status polls resolve keys every 250ms. Evicted on every key save.
-    // NOTE: Spring does not cache an empty Optional, so an unset key still
-    // reads the row per call; a SET key is the hot path and is cached.
-    @Cacheable(value = "gatewayKeys", key = "'pm-branch-webhook:' + #saId")
-    public Optional<String> branchPayMultiWebhookSecret(UUID saId) {
-        try {
-            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
-            var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
-            if (setting == null || setting.getPaymultiWebhookSecret() == null
-                    || setting.getPaymultiWebhookSecret().isBlank()) return Optional.empty();
-            return Optional.of(GatewaySecretCrypto.decrypt(setting.getPaymultiWebhookSecret(), gatewayKeySecret));
-        } catch (Exception e) {
-            return Optional.empty();
-        }
+    /** Branch Velora approved domain, or empty when unset. */
+    @Cacheable(value = "gatewayKeys", key = "'vel-branch-domain:' + #saId")
+    public Optional<String> branchVeloraDomain(UUID saId) {
+        var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
+        if (setting == null || setting.getGhVeloraDomain() == null
+                || setting.getGhVeloraDomain().isBlank()) return Optional.empty();
+        return Optional.of(setting.getGhVeloraDomain());
     }
 
-    /** Masked PLATFORM PayMultiGateway key status only — the values are never returned. */
-    public Map<String, Object> platformPayMultiKeyStatus() {
-        var row = platformKeyRepo.findById("PAYMULTI").orElse(null);
+    /** Masked PLATFORM Velora credential status only — the secret is never returned. */
+    public Map<String, Object> platformVeloraKeyStatus() {
+        var row = platformKeyRepo.findById("VELORA").orElse(null);
         boolean keySet = row != null
                 && row.getEncryptedSecretKey() != null
                 && !row.getEncryptedSecretKey().isBlank();
-        boolean whSet = row != null
-                && row.getEncryptedWebhookSecret() != null
-                && !row.getEncryptedWebhookSecret().isBlank();
         var out = new LinkedHashMap<String, Object>();
         out.put("secretKeySet", keySet);
         out.put("secretKeyLast4", keySet ? row.getSecretKeyLast4() : null);
-        out.put("webhookSecretSet", whSet);
-        out.put("webhookSecretLast4", whSet ? row.getWebhookSecretLast4() : null);
-        // v257: same mode flag as the branch key status (prefix only,
-        // value never leaves this method).
-        String mode = null;
-        if (keySet) {
-            mode = platformPayMultiSecretKey()
-                    .map(k -> k.startsWith("sk_live_") ? "live" : k.startsWith("sk_test_") ? "test" : "unknown")
-                    .orElse(null);
-        }
-        out.put("secretKeyMode", mode);
+        out.put("domain", row == null ? null : row.getApprovedDomain());
         return out;
     }
 
     /**
-     * Site-owner write of the PLATFORM (general) PayMultiGateway secret key +
-     * webhook secret. Used when a branch has NOT set its own keys.
-     * clear=true deletes the row and goes back to the env keys. Encrypted
-     * before storage; audit logs carry only set/unset + last4, never the
-     * values. Both halves are saved together, like the branch keys.
+     * Site-owner write of the PLATFORM (general) Velora secret + approved
+     * domain. Used when a branch has NOT set its own. clear=true deletes
+     * the row and goes back to the env credentials. The secret is
+     * encrypted before storage; audit logs carry only set/unset + last4 +
+     * domain, never the secret. Both halves are saved together, like the
+     * branch credentials.
      */
     @Transactional
-    // v254: evict BEFORE the save runs, so any re-read inside this call
-    // (and every deposit-path read after it) sees the new keys, never a
-    // cached old one. The v246 save-verify re-reads the row directly and
-    // is unaffected by the cache either way.
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
-    public Map<String, Object> setPlatformPayMultiKey(User owner, String secretKey, String webhookSecret, boolean clear) {
+    public Map<String, Object> setPlatformVeloraKey(User owner, String secretKey, String domain, boolean clear) {
         if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
-            throw ApiException.forbidden("Only the site owner can set the platform PayMultiGateway keys.");
+            throw ApiException.forbidden("Only the site owner can set the platform Velora credentials.");
         }
-        var before = platformPayMultiKeyStatus();
+        var before = platformVeloraKeyStatus();
         if (clear) {
-            platformKeyRepo.deleteById("PAYMULTI");
+            platformKeyRepo.deleteById("VELORA");
         } else {
             String ks = requireKeySecret();
-            var existing = platformKeyRepo.findById("PAYMULTI").orElse(null);
+            var existing = platformKeyRepo.findById("VELORA").orElse(null);
             // Start from the saved row (a blank field keeps its current
             // value); then the final row must have both halves or neither.
             String encKey = existing == null ? null : existing.getEncryptedSecretKey();
             String last4Key = existing == null ? null : existing.getSecretKeyLast4();
-            String encWh = existing == null ? null : existing.getEncryptedWebhookSecret();
-            String last4Wh = existing == null ? null : existing.getWebhookSecretLast4();
+            String dom = existing == null ? null : existing.getApprovedDomain();
             try {
                 if (secretKey != null && !secretKey.isBlank()) {
                     String v = secretKey.trim();
                     encKey = GatewaySecretCrypto.encrypt(v, ks);
                     last4Key = v.length() <= 4 ? v : v.substring(v.length() - 4);
                 }
-                if (webhookSecret != null && !webhookSecret.isBlank()) {
-                    String v = webhookSecret.trim();
-                    encWh = GatewaySecretCrypto.encrypt(v, ks);
-                    last4Wh = v.length() <= 4 ? v : v.substring(v.length() - 4);
-                }
             } catch (Exception e) {
-                throw ApiException.badRequest("Could not store the PayMultiGateway keys.");
+                throw ApiException.badRequest("Could not store the Velora secret.");
             }
-            if ((encKey == null || encKey.isBlank()) != (encWh == null || encWh.isBlank())) {
-                throw ApiException.badRequest("Save both the secret key and the webhook secret together — a key without its webhook secret creates payments that can never settle by webhook.");
+            var newDom = normalizeVeloraDomain(domain);
+            if (newDom != null) dom = newDom;
+            if ((encKey == null || encKey.isBlank()) != (dom == null || dom.isBlank())) {
+                throw ApiException.badRequest("Save both the secret key and the approved domain together — Velora needs both to start a collection.");
             }
             if (encKey == null || encKey.isBlank()) {
-                throw ApiException.badRequest("Enter the PayMultiGateway secret key and webhook secret, or use Remove to go back to the env keys.");
+                throw ApiException.badRequest("Enter the Velora secret key and approved domain, or use Remove to go back to the env credentials.");
             }
             platformKeyRepo.save(PlatformGatewayKey.builder()
-                    .gateway("PAYMULTI")
+                    .gateway("VELORA")
                     .encryptedSecretKey(encKey)
                     .secretKeyLast4(last4Key)
-                    .encryptedWebhookSecret(encWh)
-                    .webhookSecretLast4(last4Wh)
+                    .approvedDomain(dom)
                     .updatedAt(Instant.now())
                     .build());
         }
-        var after = platformPayMultiKeyStatus();
-        auditService.log(owner.getId(), "SET_PLATFORM_PAYMULTI_KEYS", "platform_gateway_keys", null,
+        var after = platformVeloraKeyStatus();
+        auditService.log(owner.getId(), "SET_PLATFORM_VELORA_KEYS", "platform_gateway_keys", null,
                 Map.of("secretKeySet", before.get("secretKeySet"),
                         "secretKeyLast4", String.valueOf(before.get("secretKeyLast4")),
-                        "webhookSecretSet", before.get("webhookSecretSet")),
+                        "domain", String.valueOf(before.get("domain"))),
                 Map.of("secretKeySet", after.get("secretKeySet"),
                         "secretKeyLast4", String.valueOf(after.get("secretKeyLast4")),
-                        "webhookSecretSet", after.get("webhookSecretSet")), null);
+                        "domain", String.valueOf(after.get("domain"))), null);
         return after;
     }
 
-    /** Decrypted PLATFORM PayMultiGateway secret key, or empty when unset/unreadable. */
-    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
-    // status polls resolve keys every 250ms. Evicted on every key save.
-    // NOTE: Spring does not cache an empty Optional, so an unset key still
-    // reads the row per call; a SET key is the hot path and is cached.
-    @Cacheable(value = "gatewayKeys", key = "'pm-platform-secret'")
-    public Optional<String> platformPayMultiSecretKey() {
+    /** Decrypted PLATFORM Velora secret, or empty when unset/unreadable. */
+    @Cacheable(value = "gatewayKeys", key = "'vel-platform-secret'")
+    public Optional<String> platformVeloraSecretKey() {
         try {
             if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
-            var row = platformKeyRepo.findById("PAYMULTI").orElse(null);
+            var row = platformKeyRepo.findById("VELORA").orElse(null);
             if (row == null || row.getEncryptedSecretKey() == null
                     || row.getEncryptedSecretKey().isBlank()) return Optional.empty();
             return Optional.of(GatewaySecretCrypto.decrypt(row.getEncryptedSecretKey(), gatewayKeySecret));
@@ -1713,41 +1685,32 @@ public class GatewayService {
         }
     }
 
-    /** Decrypted PLATFORM PayMultiGateway webhook secret, or empty when unset/unreadable. */
-    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
-    // status polls resolve keys every 250ms. Evicted on every key save.
-    // NOTE: Spring does not cache an empty Optional, so an unset key still
-    // reads the row per call; a SET key is the hot path and is cached.
-    @Cacheable(value = "gatewayKeys", key = "'pm-platform-webhook'")
-    public Optional<String> platformPayMultiWebhookSecret() {
-        try {
-            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
-            var row = platformKeyRepo.findById("PAYMULTI").orElse(null);
-            if (row == null || row.getEncryptedWebhookSecret() == null
-                    || row.getEncryptedWebhookSecret().isBlank()) return Optional.empty();
-            return Optional.of(GatewaySecretCrypto.decrypt(row.getEncryptedWebhookSecret(), gatewayKeySecret));
-        } catch (Exception e) {
-            return Optional.empty();
-        }
+    /** PLATFORM Velora approved domain, or empty when unset. */
+    @Cacheable(value = "gatewayKeys", key = "'vel-platform-domain'")
+    public Optional<String> platformVeloraDomain() {
+        var row = platformKeyRepo.findById("VELORA").orElse(null);
+        if (row == null || row.getApprovedDomain() == null
+                || row.getApprovedDomain().isBlank()) return Optional.empty();
+        return Optional.of(row.getApprovedDomain());
     }
 
     /**
-     * Decrypted platform PayMultiGateway keys for the eye toggle in the owner
-     * panel. Site-owner only. Audit-logged (set/unset + last4 only).
+     * Decrypted platform Velora secret for the eye toggle in the owner
+     * panel. Site-owner only. Audit-logged (set/unset + last4 + domain).
      */
-    public Map<String, Object> revealPlatformPayMultiKeys(User owner) {
+    public Map<String, Object> revealPlatformVeloraKeys(User owner) {
         if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
-            throw ApiException.forbidden("Only the site owner can view the platform PayMultiGateway keys.");
+            throw ApiException.forbidden("Only the site owner can view the platform Velora secret.");
         }
-        var status = platformPayMultiKeyStatus();
-        auditService.log(owner.getId(), "REVEAL_PLATFORM_PAYMULTI_KEYS", "platform_gateway_keys", null,
+        var status = platformVeloraKeyStatus();
+        auditService.log(owner.getId(), "REVEAL_PLATFORM_VELORA_KEYS", "platform_gateway_keys", null,
                 Map.of("secretKeySet", status.get("secretKeySet"),
                         "secretKeyLast4", String.valueOf(status.get("secretKeyLast4")),
-                        "webhookSecretSet", status.get("webhookSecretSet")),
+                        "domain", String.valueOf(status.get("domain"))),
                 Map.of(), null);
         var out = new LinkedHashMap<String, Object>();
-        out.put("secretKey", platformPayMultiSecretKey().orElse(null));
-        out.put("webhookSecret", platformPayMultiWebhookSecret().orElse(null));
+        out.put("secretKey", platformVeloraSecretKey().orElse(null));
+        out.put("domain", status.get("domain"));
         return out;
     }
 
@@ -1893,9 +1856,8 @@ public class GatewayService {
     /**
      * Direct super-admin write of their OWN branch's gateways — no site
      * owner approval. Ghana is any ALLOWED_GH gateway (AkwaPay, CediLink,
-     * DuoSend, PayMultiGateway); Nigeria is MANUAL (manual bank transfer),
-     * FLUTTERWAVE (Flutterwave v3 + v4: bank transfer, USSD, card, Opay)
-     * or PAYMULTI (PayMultiGateway bank transfer).
+     * DuoSend, Velora); Nigeria is MANUAL (manual bank transfer) or
+     * FLUTTERWAVE (Flutterwave v3 + v4: bank transfer, USSD, card, Opay).
      * At least one side must be supplied; the other side keeps its
      * current value. A pending gateway request is left alone: the owner
      * can still approve/reject it, and an approval would then overwrite
@@ -1915,8 +1877,8 @@ public class GatewayService {
         }
         if (ng != null && !ng.isBlank()) {
             ngV = ng.trim().toUpperCase();
-            if (!"MANUAL".equals(ngV) && !"FLUTTERWAVE".equals(ngV) && !"PAYMULTI".equals(ngV)) {
-                throw ApiException.badRequest("Nigeria gateway is manual bank transfer, Flutterwave or PayMultiGateway.");
+            if (!"MANUAL".equals(ngV) && !"FLUTTERWAVE".equals(ngV)) {
+                throw ApiException.badRequest("Nigeria gateway is manual bank transfer or Flutterwave.");
             }
         }
         if (ghV == null && ngV == null) {

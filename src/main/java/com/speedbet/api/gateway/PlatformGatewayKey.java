@@ -8,7 +8,7 @@ import java.time.Instant;
 /**
  * The PLATFORM (general) gateway secret for one gateway, set by the site
  * owner in the app — no server access needed. One row per gateway name
- * ("CEDILINK", "DUOSEND"). This is the platform fallback key: it is used
+ * ("CEDILINK", "DUOSEND", "VELORA"). This is the platform fallback key: it is used
  * when a branch has NOT set its own key, and it sits between the branch
  * key and the Railway env key in the resolution order
  * (branch key -> platform DB key -> env key).
@@ -36,12 +36,19 @@ public class PlatformGatewayKey {
 
     // The second half: the webhook secret that verifies settlement
     // webhooks (HMAC). Used by the CEDILINK and DUOSEND rows; null for
-    // other rows.
+    // other rows. Velora signs its callback with the merchant secret
+    // itself, so the VELORA row leaves this null.
     @Column(name = "encrypted_webhook_secret", length = 500)
     private String encryptedWebhookSecret;
 
     @Column(name = "webhook_secret_last4", length = 10)
     private String webhookSecretLast4;
+
+    // Velora only (v263): the platform APPROVED DOMAIN sent on every
+    // initialize. Not a secret; null for other rows. Nullable column,
+    // so ddl-auto=update adds it safely.
+    @Column(name = "approved_domain", length = 200)
+    private String approvedDomain;
 
     @Column(name = "updated_at")
     private Instant updatedAt;

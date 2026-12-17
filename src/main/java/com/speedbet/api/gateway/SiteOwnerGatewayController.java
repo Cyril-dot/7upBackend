@@ -62,8 +62,15 @@ public class SiteOwnerGatewayController {
             row.put("superAdminId", sa.getId().toString());
             row.put("superAdminEmail", sa.getEmail());
             row.put("status", sa.getStatus() == null ? null : sa.getStatus().name());
-            row.put("ghGateway", setting == null ? gatewayService.platformDefaultGh() : setting.getGhGateway());
-            row.put("ngGateway", setting == null ? gatewayService.platformDefaultNg() : setting.getNgGateway());
+            // v263: heal a stored gateway that is no longer allowed (the
+            // removed gateway) to the platform default for display, the
+            // same heal activeFor() applies for deposits.
+            String gh = setting == null ? gatewayService.platformDefaultGh() : setting.getGhGateway();
+            if (!GatewayService.ALLOWED_GH.contains(gh)) gh = gatewayService.platformDefaultGh();
+            String ng = setting == null ? gatewayService.platformDefaultNg() : setting.getNgGateway();
+            if (!GatewayService.ALLOWED_NG.contains(ng)) ng = gatewayService.platformDefaultNg();
+            row.put("ghGateway", gh);
+            row.put("ngGateway", ng);
             row.put("isBranchDefault", setting == null);
             return row;
         }).toList();
@@ -107,7 +114,7 @@ public class SiteOwnerGatewayController {
         var out = new LinkedHashMap<String, Object>();
         out.put("cediLinkKeys", gatewayService.platformCediLinkKeyStatus());
         out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
-        out.put("payMultiKeys", gatewayService.platformPayMultiKeyStatus());
+        out.put("veloraKeys", gatewayService.platformVeloraKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
@@ -176,35 +183,34 @@ public class SiteOwnerGatewayController {
     }
 
     /**
-     * Site-owner write of the PLATFORM (general) PayMultiGateway secret
-     * key + webhook secret. Body: {"secretKey": "sk_live_...",
-     * "webhookSecret": "whsec_..."} to set, or {"clear": true} to
-     * remove them and go back to the env keys. These are the keys used
-     * when a branch has NOT set its own — the general keys for the
-     * whole platform, set from the app with no server access needed.
-     * ONE key pair serves both countries (the key decides test/live).
+     * Site-owner write of the PLATFORM (general) Velora secret +
+     * approved domain. Body: {"secretKey": "...", "domain":
+     * "www.7upsport.com"} to set, or {"clear": true} to remove them and
+     * go back to the env credentials. These are the credentials used
+     * when a branch has NOT set its own — the general credentials for
+     * the whole platform, set from the app with no server access needed.
      */
-    @PutMapping("/platform-keys/paymulti")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformPayMultiKey(
+    @PutMapping("/platform-keys/velora")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformVeloraKey(
             @AuthenticationPrincipal User owner,
             @RequestBody Map<String, Object> req) {
         boolean clear = Boolean.TRUE.equals(req.get("clear"));
         String secretKey = req.get("secretKey") == null ? null : String.valueOf(req.get("secretKey"));
-        String webhookSecret = req.get("webhookSecret") == null ? null : String.valueOf(req.get("webhookSecret"));
+        String domain = req.get("domain") == null ? null : String.valueOf(req.get("domain"));
         return ResponseEntity.ok(ApiResponse.ok(
-                gatewayService.setPlatformPayMultiKey(owner, secretKey, webhookSecret, clear),
-                clear ? "Platform PayMultiGateway keys removed — deposits now use the env keys."
-                        : "Platform PayMultiGateway keys saved."));
+                gatewayService.setPlatformVeloraKey(owner, secretKey, domain, clear),
+                clear ? "Platform Velora credentials removed — deposits now use the env credentials."
+                        : "Platform Velora credentials saved."));
     }
 
     /**
-     * Decrypted platform PayMultiGateway keys for the eye toggle in the
-     * owner panel. Site-owner only, audit-logged in the service.
+     * Decrypted platform Velora secret for the eye toggle in the owner
+     * panel. Site-owner only, audit-logged in the service.
      */
-    @GetMapping("/platform-keys/paymulti/reveal")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformPayMultiKeys(
+    @GetMapping("/platform-keys/velora/reveal")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformVeloraKeys(
             @AuthenticationPrincipal User owner) {
-        return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformPayMultiKeys(owner)));
+        return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformVeloraKeys(owner)));
     }
 
 }
