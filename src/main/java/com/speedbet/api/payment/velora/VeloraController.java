@@ -147,7 +147,10 @@ public class VeloraController {
     // Velora redirects the browser to the callback_url we supplied at
     // initialize, so non-POST hits on /api/webhooks/velora 302 here.
     // Env-overridable so the domain can change without a code push.
-    @Value("${SITE_BASE_URL:https://www.7upsport.com}")
+    // v265: default is the origin users actually use
+    // (7up-six.vercel.app) — redirecting to 7upsport.com landed them
+    // on the wrong origin with no session / pending reference.
+    @Value("${SITE_BASE_URL:https://7up-six.vercel.app}")
     private String siteBaseUrl;
 
     /** Dedicated client: docs require a 10s connection timeout. */
@@ -546,7 +549,7 @@ public class VeloraController {
     public ResponseEntity<Void> webhookBrowserReturn(HttpServletRequest request) {
         String base = siteBaseUrl == null ? "" : siteBaseUrl.trim();
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
-        if (base.isEmpty()) base = "https://www.7upsport.com";
+        if (base.isEmpty()) base = "https://7up-six.vercel.app";
         String target = base + "/#/wallet";
         log.info("[Velora][Webhook] Browser return ({}) \u2014 redirecting to {}",
                 request.getMethod(), target);
