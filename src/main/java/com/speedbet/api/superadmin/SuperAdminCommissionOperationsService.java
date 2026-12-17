@@ -22,7 +22,9 @@ import com.speedbet.api.wallet.WalletRepository;
 import com.speedbet.api.wallet.WalletService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.CannotSerializeTransactionException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -242,7 +244,7 @@ public class SuperAdminCommissionOperationsService {
      * dated inside the target day, which keeps reconcile idempotent for any
      * date: a second run sees the top-up in the day's entries and adds zero.
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public SuperAdminCommissionOperationsDtos.ReconcileCommissionDto reconcile(UUID adminId, LocalDate date) {
         LocalDate reportDate = date == null ? LocalDate.now(REPORT_ZONE) : date;
         User admin = getAdmin(adminId);
@@ -303,7 +305,7 @@ public class SuperAdminCommissionOperationsService {
                 balance == null ? BigDecimal.ZERO : balance.getBalance());
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public SuperAdminCommissionOperationsDtos.CommissionPayoutDto markPaid(UUID adminId, LocalDate date) {
         LocalDate reportDate = date == null ? LocalDate.now(REPORT_ZONE) : date;
         String operationId = UUID.randomUUID().toString();
@@ -324,7 +326,7 @@ public class SuperAdminCommissionOperationsService {
      * payout record. When the balance reaches zero, all unpaid ledger entries
      * are marked paid so the daily report flips to Paid.
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public SuperAdminCommissionOperationsDtos.CommissionPayoutDto payPartial(UUID adminId, LocalDate date, BigDecimal amount) {
         if (amount == null || amount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Payment amount must be greater than zero");
@@ -349,11 +351,11 @@ public class SuperAdminCommissionOperationsService {
             // Balance fully cleared -> mark all unpaid ledger entries paid so
             // the daily report shows Paid for the affected days.
             if (newBalance.compareTo(BigDecimal.ZERO) == 0) {
-                List<CommissionLedgerEntry> entries = ledgerRepo.findByAdminIdSince(admin.getId(), Instant.EPOCH).stream()
-                        .filter(entry -> entry.getPaidAt() == null).toList();
-                entries.forEach(entry -> entry.setPaidAt(paidAt));
-                ledgerRepo.saveAll(entries);
-                log.info("commission.pay-partial.ledger-cleared operationId={} adminId={} entries={}", operationId, adminId, entries.size());
+                // v266: snapshot IDs + one guarded UPDATE (was: load every
+                // unpaid entry since epoch + one UPDATE per entry).
+                List<UUID> entryIds = ledgerRepo.findUnpaidIdsByAdminId(admin.getId());
+                int marked = markEntriesPaid(entryIds, paidAt, operationId, admin.getId());
+                log.info("commission.pay-partial.ledger-cleared operationId={} adminId={} entries={}", operationId, adminId, marked);
             }
             balanceRepo.save(balance);
 
@@ -380,23 +382,56 @@ public class SuperAdminCommissionOperationsService {
         }
     }
 
-    @Transactional
+    /**
+     * v266: batched + READ COMMITTED. The old version looped every
+     * platform admin with 2 queries each (unpaid entries + balance),
+     * then settleOne re-queried both — hundreds of statements inside
+     * one transaction that inherited the production SERIALIZABLE
+     * default, so under live traffic it aborted as an SSI pivot or
+     * ran past the panel timeout (17 Dec 2026). Now: admins (1 query),
+     * balance rows locked in userId order (1 query), the day's unpaid
+     * entries (1 query), then per settling admin one guarded bulk
+     * UPDATE + payout + wallet audit. Statement count no longer grows
+     * with the number of admins who have nothing to clear.
+     *
+     * Money safety under READ COMMITTED: the balance row lock is the
+     * same lock commission crediting takes, so credit-vs-clear
+     * serialises on the row; entries are marked paid by snapshot ID
+     * with a paidAt-is-null guard and a count check; balance, entries,
+     * payout record and wallet audit row commit or roll back together.
+     * The v265 retry stays as backstop for deadlocks.
+     */
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public SuperAdminCommissionOperationsDtos.ClearCommissionResult clearAll(LocalDate date) {
         LocalDate reportDate = date == null ? LocalDate.now(REPORT_ZONE) : date;
+        Instant from = reportDate.atStartOfDay(REPORT_ZONE).toInstant();
+        Instant to = reportDate.plusDays(1).atStartOfDay(REPORT_ZONE).toInstant();
         Instant clearedAt = Instant.now();
         String operationId = UUID.randomUUID().toString();
         log.info("commission.clear.start operationId={} date={}", operationId, reportDate);
         BigDecimal total = BigDecimal.ZERO;
         List<UUID> ids = new ArrayList<>();
-        for (User admin : userRepo.findAllByRole(UserRole.ADMIN)) {
-            List<CommissionLedgerEntry> unpaid = unpaidEntries(admin.getId(), reportDate);
-            BigDecimal amount = sum(unpaid);
-            BigDecimal available = balanceRepo.findByUserId(admin.getId()).map(AffiliateCommissionBalance::getBalance).orElse(BigDecimal.ZERO);
-            if (amount.compareTo(BigDecimal.ZERO) <= 0 || available.compareTo(BigDecimal.ZERO) <= 0) continue;
-            var payout = settleOne(admin, reportDate, operationId);
-            log.info("commission.clear.admin-success operationId={} adminId={} date={} amount={}", operationId, admin.getId(), reportDate, payout.amount());
-            total = total.add(payout.amount());
-            ids.add(admin.getId());
+        List<User> admins = userRepo.findAllByRole(UserRole.ADMIN);
+        if (!admins.isEmpty()) {
+            List<UUID> adminIds = admins.stream().map(User::getId).toList();
+            Map<UUID, AffiliateCommissionBalance> balances = lockBalances(adminIds);
+            Map<UUID, List<CommissionLedgerEntry>> unpaidByAdmin = ledgerRepo
+                    .findUnpaidByAdminIdsBetween(adminIds, from, to).stream()
+                    .collect(Collectors.groupingBy(CommissionLedgerEntry::getAdminId));
+            Set<UUID> walletAdminIds = walletAdminIds(adminIds);
+            for (User admin : admins) {
+                List<CommissionLedgerEntry> unpaid = unpaidByAdmin.getOrDefault(admin.getId(), List.of());
+                BigDecimal amount = sum(unpaid);
+                AffiliateCommissionBalance balance = balances.get(admin.getId());
+                BigDecimal available = balance == null || balance.getBalance() == null
+                        ? BigDecimal.ZERO : balance.getBalance();
+                if (amount.compareTo(BigDecimal.ZERO) <= 0 || available.compareTo(BigDecimal.ZERO) <= 0) continue;
+                var payout = settleOne(admin, unpaid, balance, walletAdminIds.contains(admin.getId()),
+                        reportDate, operationId);
+                log.info("commission.clear.admin-success operationId={} adminId={} date={} amount={}", operationId, admin.getId(), reportDate, payout.amount());
+                total = total.add(payout.amount());
+                ids.add(admin.getId());
+            }
         }
         log.info("commission.clear.success operationId={} date={} admins={} amount={}", operationId, reportDate, ids.size(), total);
         return new SuperAdminCommissionOperationsDtos.ClearCommissionResult(ids.size(), total, ids, clearedAt);
@@ -411,20 +446,27 @@ public class SuperAdminCommissionOperationsService {
      * settleAll will actually pay. Payables are grouped by BALANCE currency;
      * currencies are never combined.
      */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.READ_COMMITTED)
     public SuperAdminCommissionOperationsDtos.SettleAllPreviewDto previewSettleAll(Set<UUID> adminIds) {
         long adminsWithUnpaid = 0;
         long entriesUnpaid = 0;
         Map<String, BigDecimal> totalsByCurrency = new LinkedHashMap<>();
-        if (adminIds != null) {
+        if (adminIds != null && !adminIds.isEmpty()) {
+            // v266: two bulk queries for the whole branch (was two
+            // queries per admin — the preview itself was slow enough
+            // to risk the panel timeout on a big branch).
+            Map<UUID, Long> entryCounts = ledgerRepo.findUnpaidByAdminIds(adminIds).stream()
+                    .collect(Collectors.groupingBy(CommissionLedgerEntry::getAdminId, Collectors.counting()));
+            Map<UUID, AffiliateCommissionBalance> balances = balanceRepo.findByUserIdIn(adminIds).stream()
+                    .collect(Collectors.toMap(AffiliateCommissionBalance::getUserId, b -> b, (a, b) -> a));
             for (UUID adminId : adminIds) {
-                List<CommissionLedgerEntry> entries = ledgerRepo.findUnpaidByAdminId(adminId);
-                AffiliateCommissionBalance balance = balanceRepo.findByUserId(adminId).orElse(null);
+                long entries = entryCounts.getOrDefault(adminId, 0L);
+                AffiliateCommissionBalance balance = balances.get(adminId);
                 BigDecimal available = balance == null || balance.getBalance() == null
                         ? BigDecimal.ZERO : balance.getBalance();
-                if (entries.isEmpty() && available.compareTo(BigDecimal.ZERO) <= 0) continue;
+                if (entries == 0 && available.compareTo(BigDecimal.ZERO) <= 0) continue;
                 adminsWithUnpaid++;
-                entriesUnpaid += entries.size();
+                entriesUnpaid += entries;
                 if (available.compareTo(BigDecimal.ZERO) > 0) {
                     totalsByCurrency.merge(balance.getCurrency(), available, BigDecimal::add);
                 }
@@ -443,7 +485,7 @@ public class SuperAdminCommissionOperationsService {
      * admins with neither are skipped, never thrown. If no admin has
      * anything to settle, returns an empty result instead of throwing.
      */
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public SuperAdminCommissionOperationsDtos.SettleAllCommissionResult settleAll(Set<UUID> adminIds) {
         LocalDate settleDate = LocalDate.now(REPORT_ZONE);
         Instant settledAt = Instant.now();
@@ -454,30 +496,53 @@ public class SuperAdminCommissionOperationsService {
         Map<String, BigDecimal> totalsByCurrency = new LinkedHashMap<>();
         long adminsSettled = 0;
         long entriesSettled = 0;
-        if (adminIds != null) {
-            List<User> admins = adminIds.stream()
-                    .map(id -> userRepo.findById(id).filter(u -> u.getRole() == UserRole.ADMIN).orElse(null))
-                    .filter(Objects::nonNull)
+        if (adminIds != null && !adminIds.isEmpty()) {
+            // v266: constant-query batching. The old version ran a user
+            // lookup + unpaid-entries query + balance query for EVERY
+            // admin in the branch, then re-queried entries and balance
+            // per settling admin and saveAll'd one UPDATE per entry —
+            // all inside one transaction inheriting the production
+            // SERIALIZABLE default. Under live deposits/bets writing
+            // commission rows, every attempt aborted as an SSI pivot;
+            // five slow attempts blew past the panel's 25s timeout and
+            // Terry saw "Request timed out" with nothing settled
+            // (17 Dec 2026). Now: admins (1 query), balance rows locked
+            // in userId order (1 query), unpaid entries (1 query),
+            // wallets (1 query), then per settling admin one guarded
+            // bulk UPDATE + payout + wallet audit. The transaction is
+            // short, and READ COMMITTED + the balance row lock (the
+            // same lock crediting takes) remove the SSI abort class
+            // entirely; the v265 retry remains for deadlocks.
+            List<User> admins = userRepo.findAllById(adminIds).stream()
+                    .filter(u -> u.getRole() == UserRole.ADMIN)
                     .sorted(Comparator.comparing(User::getEmail, Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER)))
                     .toList();
-            for (User admin : admins) {
-                List<CommissionLedgerEntry> unpaid = ledgerRepo.findUnpaidByAdminId(admin.getId());
-                BigDecimal available = balanceRepo.findByUserId(admin.getId())
-                        .map(b -> b.getBalance() == null ? BigDecimal.ZERO : b.getBalance())
-                        .orElse(BigDecimal.ZERO);
-                if (unpaid.isEmpty() && available.compareTo(BigDecimal.ZERO) <= 0) continue;
-                int entriesBefore = unpaid.size();
-                var payout = settleAllOne(admin, settleDate, operationId);
-                adminsSettled++;
-                entriesSettled += entriesBefore;
-                if (payout != null) {
-                    log.info("commission.settle-all.admin-success operationId={} adminId={} date={} amount={}",
-                            operationId, admin.getId(), settleDate, payout.amount());
-                    payouts.add(payout);
-                    totalsByCurrency.merge(payout.currency(), payout.amount(), BigDecimal::add);
-                } else {
-                    log.info("commission.settle-all.admin-cleared operationId={} adminId={} date={} entries={} (no payout, balance was zero)",
-                            operationId, admin.getId(), settleDate, entriesBefore);
+            if (!admins.isEmpty()) {
+                List<UUID> ids = admins.stream().map(User::getId).toList();
+                Map<UUID, AffiliateCommissionBalance> balances = lockBalances(ids);
+                Map<UUID, List<CommissionLedgerEntry>> unpaidByAdmin = ledgerRepo.findUnpaidByAdminIds(ids).stream()
+                        .collect(Collectors.groupingBy(CommissionLedgerEntry::getAdminId));
+                Set<UUID> walletAdminIds = walletAdminIds(ids);
+                for (User admin : admins) {
+                    List<CommissionLedgerEntry> unpaid = unpaidByAdmin.getOrDefault(admin.getId(), List.of());
+                    AffiliateCommissionBalance balance = balances.get(admin.getId());
+                    BigDecimal available = balance == null || balance.getBalance() == null
+                            ? BigDecimal.ZERO : balance.getBalance();
+                    if (unpaid.isEmpty() && available.compareTo(BigDecimal.ZERO) <= 0) continue;
+                    int entriesBefore = unpaid.size();
+                    var payout = settleAllOne(admin, unpaid, balance, walletAdminIds.contains(admin.getId()),
+                            settleDate, operationId);
+                    adminsSettled++;
+                    entriesSettled += entriesBefore;
+                    if (payout != null) {
+                        log.info("commission.settle-all.admin-success operationId={} adminId={} date={} amount={}",
+                                operationId, admin.getId(), settleDate, payout.amount());
+                        payouts.add(payout);
+                        totalsByCurrency.merge(payout.currency(), payout.amount(), BigDecimal::add);
+                    } else {
+                        log.info("commission.settle-all.admin-cleared operationId={} adminId={} date={} entries={} (no payout, balance was zero)",
+                                operationId, admin.getId(), settleDate, entriesBefore);
+                    }
                 }
             }
         }
@@ -496,10 +561,10 @@ public class SuperAdminCommissionOperationsService {
      * is returned (no payout record). Callers pre-check and skip admins
      * with neither unpaid entries nor a positive balance.
      */
-    private SuperAdminCommissionOperationsDtos.CommissionPayoutDto settleAllOne(User admin, LocalDate settleDate, String operationId) {
-        List<CommissionLedgerEntry> entries = ledgerRepo.findUnpaidByAdminId(admin.getId());
+    private SuperAdminCommissionOperationsDtos.CommissionPayoutDto settleAllOne(User admin,
+            List<CommissionLedgerEntry> entries, AffiliateCommissionBalance balance, boolean hasWallet,
+            LocalDate settleDate, String operationId) {
         BigDecimal amount = sum(entries);
-        AffiliateCommissionBalance balance = balanceRepo.findByUserIdForUpdate(admin.getId()).orElse(null);
         BigDecimal available = balance == null || balance.getBalance() == null
                 ? BigDecimal.ZERO : balance.getBalance();
         log.info("commission.settle-all.inspect operationId={} adminId={} date={} entries={} ledgerAmount={} balance={}", operationId, admin.getId(), settleDate, entries.size(), amount, available);
@@ -509,10 +574,8 @@ public class SuperAdminCommissionOperationsService {
         }
 
         Instant paidAt = Instant.now();
-        if (!entries.isEmpty()) {
-            entries.forEach(entry -> entry.setPaidAt(paidAt));
-            ledgerRepo.saveAll(entries);
-        }
+        markEntriesPaid(entries.stream().map(CommissionLedgerEntry::getId).toList(),
+                paidAt, operationId, admin.getId());
         if (balance == null || available.compareTo(BigDecimal.ZERO) <= 0) {
             return null;
         }
@@ -528,7 +591,7 @@ public class SuperAdminCommissionOperationsService {
                 .userId(admin.getId()).amount(payable).currency(balance.getCurrency())
                 .status(AffiliateWithdrawalStatus.PROCESSED).reference(reference)
                 .requestedAt(paidAt).processedAt(paidAt).build());
-        if (walletRepo.findByUserId(admin.getId()).isPresent()) {
+        if (hasWallet) {
             walletService.recordExternalDebit(admin.getId(), payable, TxKind.AFFILIATE_COMMISSION_PAYOUT, reference,
                     Map.of("type", "manual_affiliate_commission_payout", "paidBy", "SUPER_ADMIN",
                             "commissionDate", settleDate.toString(), "withdrawalRequestId", payout.getId().toString()));
@@ -538,16 +601,37 @@ public class SuperAdminCommissionOperationsService {
                 payout.getStatus().name(), payout.getProcessedAt());
     }
 
+    /**
+     * Single-admin settle for one UTC day (markPaid). Locks the balance
+     * row BEFORE reading the day's unpaid entries, so the entry
+     * snapshot and the balance are consistent against a concurrent
+     * commission credit (crediting takes the same row lock first).
+     * Throw precedence preserved: no-unpaid-entries is reported before
+     * a missing balance row, exactly as before v266.
+     */
     private SuperAdminCommissionOperationsDtos.CommissionPayoutDto settleOne(User admin, LocalDate reportDate, String operationId) {
+        AffiliateCommissionBalance balance = balanceRepo.findByUserIdForUpdate(admin.getId()).orElse(null);
         List<CommissionLedgerEntry> entries = unpaidEntries(admin.getId(), reportDate);
         BigDecimal amount = sum(entries);
         log.info("commission.settle.inspect operationId={} adminId={} date={} entries={} amount={}", operationId, admin.getId(), reportDate, entries.size(), amount);
         if (amount.compareTo(BigDecimal.ZERO) <= 0)
             throw new IllegalArgumentException("Admin has no unpaid commission for " + reportDate);
+        if (balance == null)
+            throw new IllegalArgumentException("Commission balance not found for admin: " + admin.getId());
+        return settleOne(admin, entries, balance, walletRepo.findByUserId(admin.getId()).isPresent(),
+                reportDate, operationId);
+    }
 
-        AffiliateCommissionBalance balance = balanceRepo.findByUserIdForUpdate(admin.getId())
-                .orElseThrow(() -> new IllegalArgumentException("Commission balance not found for admin: " + admin.getId()));
-        log.info("commission.settle.balance operationId={} adminId={} balance={} selectedAmount={} walletPresent={}", operationId, admin.getId(), balance.getBalance(), amount, walletRepo.findByUserId(admin.getId()).isPresent());
+    /**
+     * Batched core shared by markPaid and clearAll: entries snapshot +
+     * already-locked balance in, guarded bulk mark-paid, payable capped
+     * at the balance (day settle never pays more than is owed).
+     */
+    private SuperAdminCommissionOperationsDtos.CommissionPayoutDto settleOne(User admin,
+            List<CommissionLedgerEntry> entries, AffiliateCommissionBalance balance, boolean hasWallet,
+            LocalDate reportDate, String operationId) {
+        BigDecimal amount = sum(entries);
+        log.info("commission.settle.balance operationId={} adminId={} balance={} selectedAmount={} walletPresent={}", operationId, admin.getId(), balance.getBalance(), amount, hasWallet);
         BigDecimal payable = balance.getBalance().min(amount);
         if (balance.getBalance().compareTo(amount) < 0) {
             log.warn("commission.settle.balance-mismatch operationId={} adminId={} date={} ledgerAmount={} balance={} payable={}",
@@ -555,8 +639,8 @@ public class SuperAdminCommissionOperationsService {
         }
 
         Instant paidAt = Instant.now();
-        entries.forEach(entry -> entry.setPaidAt(paidAt));
-        ledgerRepo.saveAll(entries);
+        markEntriesPaid(entries.stream().map(CommissionLedgerEntry::getId).toList(),
+                paidAt, operationId, admin.getId());
         balance.setBalance(balance.getBalance().subtract(payable));
         balance.setTotalPaidOutLifetime(balance.getTotalPaidOutLifetime().add(payable));
         balance.setLastPayoutAt(paidAt);
@@ -568,7 +652,7 @@ public class SuperAdminCommissionOperationsService {
                 .userId(admin.getId()).amount(payable).currency(balance.getCurrency())
                 .status(AffiliateWithdrawalStatus.PROCESSED).reference(reference)
                 .requestedAt(paidAt).processedAt(paidAt).build());
-        if (walletRepo.findByUserId(admin.getId()).isPresent()) {
+        if (hasWallet) {
             walletService.recordExternalDebit(admin.getId(), payable, TxKind.AFFILIATE_COMMISSION_PAYOUT, reference,
                     Map.of("type", "manual_affiliate_commission_payout", "paidBy", "SUPER_ADMIN",
                             "commissionDate", reportDate.toString(), "withdrawalRequestId", payout.getId().toString()));
@@ -576,6 +660,41 @@ public class SuperAdminCommissionOperationsService {
         return new SuperAdminCommissionOperationsDtos.CommissionPayoutDto(
                 payout.getId(), admin.getId(), admin.getEmail(), payable, balance.getCurrency(), reference,
                 payout.getStatus().name(), payout.getProcessedAt());
+    }
+
+    /** Lock balance rows for a set of admins in one query, keyed by userId. */
+    private Map<UUID, AffiliateCommissionBalance> lockBalances(List<UUID> adminIds) {
+        if (adminIds.isEmpty()) return Map.of();
+        return balanceRepo.findByUserIdInForUpdate(adminIds).stream()
+                .collect(Collectors.toMap(AffiliateCommissionBalance::getUserId, b -> b, (a, b) -> a));
+    }
+
+    /** Which of these admins have a wallet (one query), for the audit row. */
+    private Set<UUID> walletAdminIds(List<UUID> adminIds) {
+        if (adminIds.isEmpty()) return Set.of();
+        return walletRepo.findAllByUserIdIn(adminIds).stream()
+                .map(w -> w.getUserId()).collect(Collectors.toSet());
+    }
+
+    /**
+     * Mark a snapshot of ledger entries paid in one guarded UPDATE and
+     * verify every snapshot row was still unpaid. A short count means
+     * another transaction settled some of them first — under the
+     * balance row lock that should be impossible, so treat it as a
+     * transient conflict: roll this attempt back and let the v265
+     * retry re-read fresh state rather than risk a double-settle.
+     */
+    private int markEntriesPaid(List<UUID> entryIds, Instant paidAt, String operationId, UUID adminId) {
+        if (entryIds.isEmpty()) return 0;
+        int marked = ledgerRepo.markPaidByIds(entryIds, paidAt);
+        if (marked != entryIds.size()) {
+            log.warn("commission.mark-paid.count-mismatch operationId={} adminId={} snapshot={} marked={} — rolling back for retry",
+                    operationId, adminId, entryIds.size(), marked);
+            throw new CannotSerializeTransactionException(
+                    "Commission entries changed during settle (snapshot " + entryIds.size()
+                            + ", marked " + marked + ")");
+        }
+        return marked;
     }
 
     private List<CommissionLedgerEntry> unpaidEntries(UUID adminId, LocalDate date) {
