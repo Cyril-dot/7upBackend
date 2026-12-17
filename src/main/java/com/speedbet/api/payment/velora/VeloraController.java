@@ -26,6 +26,8 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -140,6 +142,13 @@ public class VeloraController {
     private String envDomain;
     @Value("${app.velora.callback-url:https://sevenupbackend-v59c.onrender.com/api/webhooks/velora}")
     private String callbackUrl;
+
+    // Where a customer's BROWSER lands after Velora checkout (v264):
+    // Velora redirects the browser to the callback_url we supplied at
+    // initialize, so non-POST hits on /api/webhooks/velora 302 here.
+    // Env-overridable so the domain can change without a code push.
+    @Value("${SITE_BASE_URL:https://www.7upsport.com}")
+    private String siteBaseUrl;
 
     /** Dedicated client: docs require a 10s connection timeout. */
     private WebClient veloraClient() {
@@ -520,6 +529,32 @@ public class VeloraController {
         out.put("currency", "GHS");
         return out;
     }
+    // ═══════════════════════════════════════════════════════════════════════
+    // BROWSER RETURN — non-POST /api/webhooks/velora (v264).
+    // Velora's hosted checkout redirects the customer's browser to the
+    // callback_url supplied at initialize. That URL is our signed
+    // server-to-server webhook, so browsers used to land on a 403.
+    // Any hit that is not the signed JSON POST now 302s to the 7UP
+    // wallet page, where the frontend resume-polls the pending
+    // reference and shows the credit land. Query params Velora may
+    // append are ignored. The signed POST below is untouched: an
+    // unsigned POST still never credits anything.
+    // ═══════════════════════════════════════════════════════════════════════
+    @RequestMapping(value = "/api/webhooks/velora",
+            method = {RequestMethod.GET, RequestMethod.HEAD, RequestMethod.PUT,
+                      RequestMethod.DELETE, RequestMethod.PATCH})
+    public ResponseEntity<Void> webhookBrowserReturn(HttpServletRequest request) {
+        String base = siteBaseUrl == null ? "" : siteBaseUrl.trim();
+        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        if (base.isEmpty()) base = "https://www.7upsport.com";
+        String target = base + "/#/wallet";
+        log.info("[Velora][Webhook] Browser return ({}) \u2014 redirecting to {}",
+                request.getMethod(), target);
+        return ResponseEntity.status(HttpStatus.FOUND)
+                .header(HttpHeaders.LOCATION, target)
+                .build();
+    }
+
 
     // ═══════════════════════════════════════════════════════════════════════
     // CALLBACK — POST /api/webhooks/velora (covered by POST /api/webhooks/**
