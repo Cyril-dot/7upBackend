@@ -34,12 +34,12 @@ public class BranchGatewaySetting {
     @Column(name = "super_admin_id", nullable = false, unique = true)
     private UUID superAdminId;
 
-    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, CEDILINK, DUOSEND. */
+    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, CEDILINK, DUOSEND, VELORA. */
     @Column(name = "gh_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ghGateway = "AKWAPAY";
 
-    /** Nigeria deposit gateway. Allowed: GMP, KORAPAY. */
+    /** Nigeria deposit gateway. Allowed: GMP, KORAPAY, MANUAL, FLUTTERWAVE. */
     @Column(name = "ng_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ngGateway = "GMP";
@@ -196,29 +196,28 @@ public class BranchGatewaySetting {
     @Column(name = "gh_duosend_webhook_secret_last4", length = 10)
     private String ghDuosendWebhookSecretLast4;
 
-    // ── PayMultiGateway keys (v252) ─────────────────────────────────────
+    // ── Ghana: this branch's OWN Velora credentials (v263) ───────────────
     // Encrypted with GatewaySecretCrypto (server env GATEWAY_KEY_SECRET).
-    // ONE key pair serves BOTH countries (the key decides test/live:
-    // sk_test_ / sk_live_). When set, deposits from users on this
-    // branch run on the super admin's PayMultiGateway account instead
-    // of the platform keys. PayMultiGateway needs BOTH halves: the
-    // secret key (Bearer auth) creates payments, and the webhook
-    // secret (whsec_...) verifies settlement webhooks (HMAC) — a key
-    // without its webhook secret would create payments that can never
-    // settle by webhook. Blank = fall back to the platform keys. Only
-    // the last 4 of each are ever returned, never the values. Nullable
-    // columns only, so ddl-auto=update adds them safely.
-    @Column(name = "paymulti_secret_key", length = 500)
-    private String paymultiSecretKey;
+    // Velora (hosted OTP checkout) needs the merchant secret (Bearer auth
+    // for initialize/verify, and the HMAC key for the signed callback)
+    // plus the branch's APPROVED DOMAIN, which is sent on every
+    // initialize and must be listed under Allowed domains in the Velora
+    // dashboard. The domain is not a secret and is stored plain. When set,
+    // Ghana deposits from users on this branch run on the super admin's
+    // own Velora merchant account instead of the platform credentials.
+    // Blank = fall back to the platform credentials. Only the last 4 of
+    // the secret are ever returned, never the value. Nullable columns
+    // only, so ddl-auto=update adds them safely. (The removed gateway's
+    // old key columns stay in the database untouched — ddl-auto never
+    // drops columns, and no code reads them any more.)
+    @Column(name = "gh_velora_secret_key", length = 500)
+    private String ghVeloraSecretKey;
 
-    @Column(name = "paymulti_secret_key_last4", length = 10)
-    private String paymultiSecretKeyLast4;
+    @Column(name = "gh_velora_secret_key_last4", length = 10)
+    private String ghVeloraSecretKeyLast4;
 
-    @Column(name = "paymulti_webhook_secret", length = 500)
-    private String paymultiWebhookSecret;
-
-    @Column(name = "paymulti_webhook_secret_last4", length = 10)
-    private String paymultiWebhookSecretLast4;
+    @Column(name = "gh_velora_domain", length = 200)
+    private String ghVeloraDomain;
 
     // ── Branch deposits maintenance mode (v161) ──────────────────────────
     // Null = deposits enabled (the default). A super admin flips this from
