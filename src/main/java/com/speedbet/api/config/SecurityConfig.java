@@ -175,6 +175,11 @@ public class SecurityConfig {
                         //       internally via the X-Telegram-Bot-Api-Secret-Token header
                         //       (see SupportTelegramService.handleUpdate).
                         .requestMatchers(HttpMethod.GET,  "/api/tip/**").permitAll()
+                        // Velora browser return (v264): Velora checkout redirects the
+                        // customer's browser to our callback_url after payment; the
+                        // non-POST handler 302s to the wallet page. The signed POST
+                        // stays HMAC-validated inside VeloraController either way.
+                        .requestMatchers("/api/webhooks/velora").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/webhooks/**").permitAll()
                         // ── Booking ───────────────────────────────────────────────────────
                         .requestMatchers(HttpMethod.POST, "/api/booking/redeem").permitAll()
