@@ -29,6 +29,21 @@ public interface AffiliateCommissionBalanceRepository extends JpaRepository<Affi
     Optional<AffiliateCommissionBalance> findByUserIdForUpdate(@Param("userId") UUID userId);
 
     /**
+     * v266: lock the balance rows of a SET of admins in ONE query, in
+     * userId order so concurrent settle/clear runs (and single-admin
+     * pay, which locks one row) always take locks in a deterministic
+     * order and cannot deadlock each other. Commission crediting takes
+     * the same row lock (findByUserIdForUpdate), so a credit landing
+     * mid-settle either commits before the lock (included in the
+     * payable) or waits until the settle commits (lands on the zeroed
+     * balance and stays owed). Callers must not pass an empty
+     * collection.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT b FROM AffiliateCommissionBalance b WHERE b.userId IN :userIds ORDER BY b.userId")
+    List<AffiliateCommissionBalance> findByUserIdInForUpdate(@Param("userIds") Collection<UUID> userIds);
+
+    /**
      * All affiliates who currently have a positive commission balance ready for payout.
      * Used by the daily payout scheduler.
      */
