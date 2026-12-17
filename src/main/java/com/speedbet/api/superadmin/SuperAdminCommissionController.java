@@ -135,14 +135,15 @@ public class SuperAdminCommissionController {
         requireAdminOf(actor, adminId);
         String operationId = UUID.randomUUID().toString();
         try {
-            var result = amount != null
+            var result = TransientDbRetry.execute(operationId, "pay", () -> amount != null
                     ? operationsService.payPartial(adminId, date, amount)
-                    : operationsService.markPaid(adminId, date);
+                    : operationsService.markPaid(adminId, date));
             return ResponseEntity.ok(ApiResponse.ok(result, amount != null ? "Partial commission payment recorded" : "Commission day marked as paid"));
         } catch (RuntimeException ex) {
             log.error("commission.pay.http-failed operationId={} adminId={} date={} amount={} type={} message={}", operationId, adminId, date, amount, ex.getClass().getSimpleName(), ex.getMessage(), ex);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(ApiResponse.error("Commission payout failed. operationId=" + operationId + " reason=" + safeMessage(ex)));
+                    .body(ApiResponse.error(cleanMessage(ex, operationId,
+                            "Could not record the commission payment right now — please try again in a moment.")));
         }
     }
 
@@ -155,11 +156,15 @@ public class SuperAdminCommissionController {
         requireAdminOf(actor, adminId);
         String operationId = UUID.randomUUID().toString();
         try {
-            return ResponseEntity.ok(ApiResponse.ok(operationsService.reconcile(adminId, date), "Commission reconciled"));
+            return ResponseEntity.ok(ApiResponse.ok(
+                    TransientDbRetry.execute(operationId, "reconcile",
+                            () -> operationsService.reconcile(adminId, date)),
+                    "Commission reconciled"));
         } catch (RuntimeException ex) {
             log.error("commission.reconcile.http-failed operationId={} adminId={} date={} type={} message={}", operationId, adminId, date, ex.getClass().getSimpleName(), ex.getMessage(), ex);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(ApiResponse.error("Commission reconcile failed. operationId=" + operationId + " reason=" + safeMessage(ex)));
+                    .body(ApiResponse.error(cleanMessage(ex, operationId,
+                            "Could not reconcile commission right now — please try again in a moment.")));
         }
     }
 
@@ -174,11 +179,15 @@ public class SuperAdminCommissionController {
         }
         String operationId = UUID.randomUUID().toString();
         try {
-            return ResponseEntity.ok(ApiResponse.ok(operationsService.clearAll(date), "Commission day cleared"));
+            return ResponseEntity.ok(ApiResponse.ok(
+                    TransientDbRetry.execute(operationId, "clear",
+                            () -> operationsService.clearAll(date)),
+                    "Commission day cleared"));
         } catch (RuntimeException ex) {
             log.error("commission.clear.http-failed operationId={} date={} type={} message={}", operationId, date, ex.getClass().getSimpleName(), ex.getMessage(), ex);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(ApiResponse.error("Commission clear failed. operationId=" + operationId + " reason=" + safeMessage(ex)));
+                    .body(ApiResponse.error(cleanMessage(ex, operationId,
+                            "Could not clear commission right now — please try again in a moment.")));
         }
     }
 
@@ -195,7 +204,8 @@ public class SuperAdminCommissionController {
         } catch (RuntimeException ex) {
             log.error("commission.settle-all.preview.http-failed operationId={} type={} message={}", operationId, ex.getClass().getSimpleName(), ex.getMessage(), ex);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(ApiResponse.error("Commission settle-all preview failed. operationId=" + operationId + " reason=" + safeMessage(ex)));
+                    .body(ApiResponse.error(cleanMessage(ex, operationId,
+                            "Could not load the settle preview right now — please try again in a moment.")));
         }
     }
 
@@ -208,17 +218,35 @@ public class SuperAdminCommissionController {
         }
         String operationId = UUID.randomUUID().toString();
         try {
-            return ResponseEntity.ok(ApiResponse.ok(operationsService.settleAll(hierarchy.adminIdsOfSuperAdmin(actor.getId())), "Commission settled"));
+            return ResponseEntity.ok(ApiResponse.ok(
+                    TransientDbRetry.execute(operationId, "settle-all",
+                            () -> operationsService.settleAll(hierarchy.adminIdsOfSuperAdmin(actor.getId()))),
+                    "Commission settled"));
         } catch (RuntimeException ex) {
             log.error("commission.settle-all.http-failed operationId={} type={} message={}", operationId, ex.getClass().getSimpleName(), ex.getMessage(), ex);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(ApiResponse.error("Commission settle-all failed. operationId=" + operationId + " reason=" + safeMessage(ex)));
+                    .body(ApiResponse.error(cleanMessage(ex, operationId,
+                            "Could not settle right now — please try again in a moment.")));
         }
     }
 
-    private String safeMessage(RuntimeException ex) {
-        String message = ex.getMessage();
-        return message == null || message.isBlank() ? ex.getClass().getSimpleName() : message;
+    /**
+     * v265: what the panel may show. Business errors carry messages
+     * written for humans ("Admin has no unpaid commission for ...") and
+     * pass through. Everything else — database/Hibernate failures above
+     * all — becomes a short plain sentence plus a short ref that matches
+     * the operationId in the server logs. Raw SQL/stack text must never
+     * reach the panel (it did on 17 Dec 2026: the settle-all popup
+     * showed the full serialization error + INSERT statement).
+     */
+    private String cleanMessage(RuntimeException ex, String operationId, String fallback) {
+        if (ex instanceof IllegalArgumentException
+                || ex instanceof com.speedbet.api.common.ApiException) {
+            String message = ex.getMessage();
+            if (message != null && !message.isBlank()) return message;
+        }
+        String ref = operationId == null ? "" : operationId.substring(0, Math.min(8, operationId.length()));
+        return ref.isEmpty() ? fallback : fallback + " (ref: " + ref + ")";
     }
 
     // ─── Per-admin (legacy shape) ───────────────────────────────────────────
