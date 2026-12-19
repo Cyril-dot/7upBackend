@@ -53,6 +53,8 @@ public class SuperAdminGatewayController {
         out.put("cediLinkKeys", gatewayService.cediLinkKeyStatus(actor.getId()));
         out.put("duoSendKeys", gatewayService.duoSendKeyStatus(actor.getId()));
         out.put("veloraKeys", gatewayService.veloraKeyStatus(actor.getId()));
+        out.put("megaPayKeys", gatewayService.megaPayKeyStatus(actor.getId()));
+        out.put("megaPayPlatformKeys", gatewayService.platformMegaPayKeyStatus());
         out.put("depositsEnabled", gatewayService.depositsEnabledFor(actor));
         out.put("pendingRequest", pending);
         out.put("allowedGh", GatewayService.ALLOWED_GH);
@@ -192,6 +194,27 @@ public class SuperAdminGatewayController {
         return ResponseEntity.ok(ApiResponse.ok(saved,
                 clear ? "Your own Velora credentials were removed. Ghana deposits on your branch now use the platform credentials."
                         : "Your own Velora credentials were saved. Ghana deposits on your branch now run on your Velora account."));
+    }
+
+    /**
+     * Direct set of the branch's OWN MegaPay secret for Ghana deposits.
+     * The secret (mp_test_sk_... or mp_live_sk_...) is stored encrypted
+     * and never returned — the response carries set/unset + last4 +
+     * TEST/LIVE mode only. clear=true wipes it back to the platform
+     * secret.
+     */
+    @PutMapping("/megapay-keys")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setMegaPayKeys(
+            @AuthenticationPrincipal User actor,
+            @RequestBody Map<String, Object> req) {
+        requireSuperAdmin(actor);
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        var saved = gatewayService.setMegaPayKeys(actor,
+                req.get("secretKey") == null ? null : req.get("secretKey").toString(),
+                clear);
+        return ResponseEntity.ok(ApiResponse.ok(saved,
+                clear ? "Your own MegaPay secret was removed. Ghana deposits on your branch now use the platform secret."
+                        : "Your own MegaPay secret was saved. Ghana deposits on your branch now run on your MegaPay account."));
     }
 
     /**

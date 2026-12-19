@@ -115,6 +115,7 @@ public class SiteOwnerGatewayController {
         out.put("cediLinkKeys", gatewayService.platformCediLinkKeyStatus());
         out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
         out.put("veloraKeys", gatewayService.platformVeloraKeyStatus());
+        out.put("megaPayKeys", gatewayService.platformMegaPayKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
@@ -211,6 +212,35 @@ public class SiteOwnerGatewayController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformVeloraKeys(
             @AuthenticationPrincipal User owner) {
         return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformVeloraKeys(owner)));
+    }
+
+    /**
+     * Site-owner write of the PLATFORM (general) MegaPay secret.
+     * Body: {"secretKey": "mp_live_sk_..."} to set, or {"clear": true}
+     * to remove it and go back to the env secret. This is the secret
+     * used when a branch has NOT set its own — the general secret for
+     * the whole platform, set from the app with no server access needed.
+     */
+    @PutMapping("/platform-keys/megapay")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformMegaPayKey(
+            @AuthenticationPrincipal User owner,
+            @RequestBody Map<String, Object> req) {
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        String secretKey = req.get("secretKey") == null ? null : String.valueOf(req.get("secretKey"));
+        return ResponseEntity.ok(ApiResponse.ok(
+                gatewayService.setPlatformMegaPayKey(owner, secretKey, clear),
+                clear ? "Platform MegaPay secret removed — deposits now use the env secret."
+                        : "Platform MegaPay secret saved."));
+    }
+
+    /**
+     * Decrypted platform MegaPay secret for the eye toggle in the owner
+     * panel. Site-owner only, audit-logged in the service.
+     */
+    @GetMapping("/platform-keys/megapay/reveal")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformMegaPayKeys(
+            @AuthenticationPrincipal User owner) {
+        return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformMegaPayKeys(owner)));
     }
 
 }
