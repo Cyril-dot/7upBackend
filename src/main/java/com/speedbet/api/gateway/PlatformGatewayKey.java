@@ -8,7 +8,7 @@ import java.time.Instant;
 /**
  * The PLATFORM (general) gateway secret for one gateway, set by the site
  * owner in the app — no server access needed. One row per gateway name
- * ("CEDILINK", "DUOSEND", "VELORA"). This is the platform fallback key: it is used
+ * ("CEDILINK", "DUOSEND", "VELORA", "MEGAPAY"). This is the platform fallback key: it is used
  * when a branch has NOT set its own key, and it sits between the branch
  * key and the Railway env key in the resolution order
  * (branch key -> platform DB key -> env key).
@@ -49,6 +49,13 @@ public class PlatformGatewayKey {
     // so ddl-auto=update adds it safely.
     @Column(name = "approved_domain", length = 200)
     private String approvedDomain;
+
+    // MegaPay only (v267): TEST or LIVE, derived from the secret-key
+    // prefix at save time so panels can show the mode without
+    // decrypting. Null for other rows. Nullable column, so
+    // ddl-auto=update adds it safely.
+    @Column(name = "key_mode", length = 10)
+    private String keyMode;
 
     @Column(name = "updated_at")
     private Instant updatedAt;

@@ -66,7 +66,7 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "CEDILINK", "DUOSEND", "VELORA");
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "CEDILINK", "DUOSEND", "VELORA", "MEGAPAY");
     public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
@@ -118,7 +118,7 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, CEDILINK, DUOSEND, VELORA.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, CEDILINK, DUOSEND, VELORA, MEGAPAY.");
         return v;
     }
 
@@ -1714,6 +1714,226 @@ public class GatewayService {
         return out;
     }
 
+
+    // ─── MegaPay credentials (v267) — mirrors the Velora block above ────
+    // Ghana only (direct MoMo prompt + hosted OTP fallback). MegaPay
+    // needs only the secret key: mp_test_sk_... runs against test data,
+    // mp_live_sk_... moves real money, and public keys cannot create or
+    // read payments — so anything without a secret prefix is refused at
+    // save time. The mode is stored beside the encrypted secret so
+    // panels can show a TEST/LIVE chip without decrypting. Resolution
+    // order everywhere: branch -> platform DB -> env.
+
+    /** TEST / LIVE from a MegaPay secret prefix, or null when not a secret. */
+    public static String megaPayModeForSecret(String secret) {
+        if (secret == null) return null;
+        var v = secret.trim();
+        if (v.startsWith("mp_test_sk_")) return "TEST";
+        if (v.startsWith("mp_live_sk_")) return "LIVE";
+        return null;
+    }
+
+    private static String requireMegaPaySecret(String secretKey) {
+        var v = secretKey == null ? "" : secretKey.trim();
+        if (megaPayModeForSecret(v) == null) {
+            throw ApiException.badRequest(
+                    "Paste a MegaPay secret key (mp_test_sk_... or mp_live_sk_...). Public keys cannot create payments.");
+        }
+        return v;
+    }
+
+    /** Masked branch MegaPay credential status only — the secret is never returned. */
+    public Map<String, Object> megaPayKeyStatus(UUID saId) {
+        var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
+        boolean keySet = setting != null
+                && setting.getGhMegapaySecretKey() != null
+                && !setting.getGhMegapaySecretKey().isBlank();
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", keySet);
+        out.put("secretKeyLast4", keySet ? setting.getGhMegapaySecretKeyLast4() : null);
+        out.put("mode", keySet ? setting.getGhMegapayKeyMode() : null);
+        return out;
+    }
+
+    /**
+     * Decrypted branch MegaPay secret for the eye toggle in the SA
+     * Gateways tab. Super-admin only, own branch. Audit-logged
+     * (set/unset + last4 + mode only — the value is returned to the
+     * caller and never logged).
+     */
+    public Map<String, Object> revealMegaPayKeys(User sa) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can view their branch MegaPay secret.");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId()).orElse(null);
+        var status = megaPayKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "REVEAL_MEGAPAY_KEYS", "branch_gateway_settings",
+                setting == null ? null : setting.getId(),
+                Map.of("secretKeySet", status.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(status.get("secretKeyLast4")),
+                        "mode", String.valueOf(status.get("mode"))),
+                Map.of(), null);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKey", branchMegaPaySecretKey(sa.getId()).orElse(null));
+        out.put("mode", status.get("mode"));
+        return out;
+    }
+
+    /**
+     * Direct super-admin write of their OWN MegaPay secret for Ghana
+     * deposits on their branch. clear=true wipes it back to the
+     * platform secret. The secret is encrypted before storage; audit
+     * logs carry only set/unset + last4 + mode, never the secret.
+     */
+    @Transactional
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
+    public Map<String, Object> setMegaPayKeys(User sa, String secretKey, boolean clear) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can set MegaPay credentials for their branch.");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId())
+                .orElseGet(() -> BranchGatewaySetting.builder()
+                        .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
+        var before = megaPayKeyStatus(sa.getId());
+        if (clear) {
+            setting.setGhMegapaySecretKey(null);
+            setting.setGhMegapaySecretKeyLast4(null);
+            setting.setGhMegapayKeyMode(null);
+        } else {
+            if (secretKey == null || secretKey.isBlank()) {
+                throw ApiException.badRequest("Paste your MegaPay secret key, or use Remove to go back to the platform secret.");
+            }
+            String v = requireMegaPaySecret(secretKey);
+            String ks = requireKeySecret();
+            try {
+                setting.setGhMegapaySecretKey(GatewaySecretCrypto.encrypt(v, ks));
+            } catch (Exception e) {
+                throw ApiException.badRequest("Could not store the secret key.");
+            }
+            setting.setGhMegapaySecretKeyLast4(v.length() <= 4 ? v : v.substring(v.length() - 4));
+            setting.setGhMegapayKeyMode(megaPayModeForSecret(v));
+        }
+        setting.setUpdatedBy(sa.getId());
+        setting.setUpdatedAt(Instant.now());
+        var saved = settingRepo.save(setting);
+        var after = megaPayKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "SET_MEGAPAY_KEYS", "branch_gateway_settings", saved.getId(),
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(before.get("secretKeyLast4")),
+                        "mode", String.valueOf(before.get("mode"))),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(after.get("secretKeyLast4")),
+                        "mode", String.valueOf(after.get("mode"))), null);
+        return after;
+    }
+
+    /** Decrypted branch MegaPay secret, or empty when unset/unreadable. */
+    @Cacheable(value = "gatewayKeys", key = "'mp-branch-secret:' + #saId")
+    public Optional<String> branchMegaPaySecretKey(UUID saId) {
+        try {
+            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
+            var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
+            if (setting == null || setting.getGhMegapaySecretKey() == null
+                    || setting.getGhMegapaySecretKey().isBlank()) return Optional.empty();
+            return Optional.of(GatewaySecretCrypto.decrypt(setting.getGhMegapaySecretKey(), gatewayKeySecret));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    /** Masked PLATFORM MegaPay credential status only — the secret is never returned. */
+    public Map<String, Object> platformMegaPayKeyStatus() {
+        var row = platformKeyRepo.findById("MEGAPAY").orElse(null);
+        boolean keySet = row != null
+                && row.getEncryptedSecretKey() != null
+                && !row.getEncryptedSecretKey().isBlank();
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", keySet);
+        out.put("secretKeyLast4", keySet ? row.getSecretKeyLast4() : null);
+        out.put("mode", keySet ? row.getKeyMode() : null);
+        return out;
+    }
+
+    /**
+     * Site-owner write of the PLATFORM (general) MegaPay secret. Used
+     * when a branch has NOT set its own. clear=true deletes the row and
+     * goes back to the env secret. The secret is encrypted before
+     * storage; audit logs carry only set/unset + last4 + mode.
+     */
+    @Transactional
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
+    public Map<String, Object> setPlatformMegaPayKey(User owner, String secretKey, boolean clear) {
+        if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
+            throw ApiException.forbidden("Only the site owner can set the platform MegaPay secret.");
+        }
+        var before = platformMegaPayKeyStatus();
+        if (clear) {
+            platformKeyRepo.deleteById("MEGAPAY");
+        } else {
+            if (secretKey == null || secretKey.isBlank()) {
+                throw ApiException.badRequest("Paste the MegaPay secret key, or use Remove to go back to the env secret.");
+            }
+            String v = requireMegaPaySecret(secretKey);
+            String ks = requireKeySecret();
+            String encKey;
+            try {
+                encKey = GatewaySecretCrypto.encrypt(v, ks);
+            } catch (Exception e) {
+                throw ApiException.badRequest("Could not store the MegaPay secret.");
+            }
+            platformKeyRepo.save(PlatformGatewayKey.builder()
+                    .gateway("MEGAPAY")
+                    .encryptedSecretKey(encKey)
+                    .secretKeyLast4(v.length() <= 4 ? v : v.substring(v.length() - 4))
+                    .keyMode(megaPayModeForSecret(v))
+                    .updatedAt(Instant.now())
+                    .build());
+        }
+        var after = platformMegaPayKeyStatus();
+        auditService.log(owner.getId(), "SET_PLATFORM_MEGAPAY_KEYS", "platform_gateway_keys", null,
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(before.get("secretKeyLast4")),
+                        "mode", String.valueOf(before.get("mode"))),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(after.get("secretKeyLast4")),
+                        "mode", String.valueOf(after.get("mode"))), null);
+        return after;
+    }
+
+    /** Decrypted PLATFORM MegaPay secret, or empty when unset/unreadable. */
+    @Cacheable(value = "gatewayKeys", key = "'mp-platform-secret'")
+    public Optional<String> platformMegaPaySecretKey() {
+        try {
+            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
+            var row = platformKeyRepo.findById("MEGAPAY").orElse(null);
+            if (row == null || row.getEncryptedSecretKey() == null
+                    || row.getEncryptedSecretKey().isBlank()) return Optional.empty();
+            return Optional.of(GatewaySecretCrypto.decrypt(row.getEncryptedSecretKey(), gatewayKeySecret));
+        } catch (Exception e) {
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Decrypted platform MegaPay secret for the eye toggle in the owner
+     * panel. Site-owner only. Audit-logged (set/unset + last4 + mode).
+     */
+    public Map<String, Object> revealPlatformMegaPayKeys(User owner) {
+        if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
+            throw ApiException.forbidden("Only the site owner can view the platform MegaPay secret.");
+        }
+        var status = platformMegaPayKeyStatus();
+        auditService.log(owner.getId(), "REVEAL_PLATFORM_MEGAPAY_KEYS", "platform_gateway_keys", null,
+                Map.of("secretKeySet", status.get("secretKeySet"),
+                        "secretKeyLast4", String.valueOf(status.get("secretKeyLast4")),
+                        "mode", String.valueOf(status.get("mode"))),
+                Map.of(), null);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKey", platformMegaPaySecretKey().orElse(null));
+        out.put("mode", status.get("mode"));
+        return out;
+    }
+
     public Optional<UUID> resolveBranchSuperAdminId(UUID userId) {
         if (userId == null) return Optional.empty();
         var user = userRepo.findById(userId).orElse(null);
@@ -1856,7 +2076,7 @@ public class GatewayService {
     /**
      * Direct super-admin write of their OWN branch's gateways — no site
      * owner approval. Ghana is any ALLOWED_GH gateway (AkwaPay, CediLink,
-     * DuoSend, Velora); Nigeria is MANUAL (manual bank transfer) or
+     * DuoSend, Velora, MegaPay); Nigeria is MANUAL (manual bank transfer) or
      * FLUTTERWAVE (Flutterwave v3 + v4: bank transfer, USSD, card, Opay).
      * At least one side must be supplied; the other side keeps its
      * current value. A pending gateway request is left alone: the owner

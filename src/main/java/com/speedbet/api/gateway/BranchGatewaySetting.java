@@ -34,7 +34,7 @@ public class BranchGatewaySetting {
     @Column(name = "super_admin_id", nullable = false, unique = true)
     private UUID superAdminId;
 
-    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, CEDILINK, DUOSEND, VELORA. */
+    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, CEDILINK, DUOSEND, VELORA, MEGAPAY. */
     @Column(name = "gh_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ghGateway = "AKWAPAY";
@@ -218,6 +218,25 @@ public class BranchGatewaySetting {
 
     @Column(name = "gh_velora_domain", length = 200)
     private String ghVeloraDomain;
+
+    // ── Ghana: this branch's OWN MegaPay secret (v267) ─────────────────
+    // Encrypted with GatewaySecretCrypto (server env GATEWAY_KEY_SECRET).
+    // MegaPay needs only the secret key (mp_test_sk_... or
+    // mp_live_sk_...); the key prefix decides test/live mode, stored
+    // beside it so panels can show a TEST/LIVE chip without decrypting.
+    // When set, Ghana deposits from users on this branch run on the
+    // super admin's own MegaPay account instead of the platform secret.
+    // Blank = fall back to the platform secret. Only the last 4 and the
+    // mode are ever returned, never the value. Nullable columns only,
+    // so ddl-auto=update adds them safely.
+    @Column(name = "gh_megapay_secret_key", length = 500)
+    private String ghMegapaySecretKey;
+
+    @Column(name = "gh_megapay_secret_key_last4", length = 10)
+    private String ghMegapaySecretKeyLast4;
+
+    @Column(name = "gh_megapay_key_mode", length = 10)
+    private String ghMegapayKeyMode;
 
     // ── Branch deposits maintenance mode (v161) ──────────────────────────
     // Null = deposits enabled (the default). A super admin flips this from
