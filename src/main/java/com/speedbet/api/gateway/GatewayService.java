@@ -66,7 +66,7 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "CEDILINK", "DUOSEND", "VELORA", "MEGAPAY");
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY");
     public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
@@ -118,7 +118,7 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, CEDILINK, DUOSEND, VELORA, MEGAPAY.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY.");
         return v;
     }
 
@@ -839,307 +839,7 @@ public class GatewayService {
 
     /** Branch super admin for a user id (webhook routing has no principal). */
 
-    // ─── CediLink keys (v215) — mirrors the AkwaPay block above ───────────
-    // Branch secret key + webhook secret, both-or-neither; platform keys
-    // the same, set by the site owner. Resolution order everywhere:
-    // branch -> platform DB -> env. CediLink is the platform/default
-    // Ghana gateway (DEFAULT_GH), so the platform keys are the general
-    // keys for the whole platform.
-
-    /** Masked branch CediLink key status only — the values are never returned. */
-    public Map<String, Object> cediLinkKeyStatus(UUID saId) {
-        var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
-        boolean keySet = setting != null
-                && setting.getGhCedilinkSecretKey() != null
-                && !setting.getGhCedilinkSecretKey().isBlank();
-        boolean whSet = setting != null
-                && setting.getGhCedilinkWebhookSecret() != null
-                && !setting.getGhCedilinkWebhookSecret().isBlank();
-        var out = new LinkedHashMap<String, Object>();
-        out.put("secretKeySet", keySet);
-        out.put("secretKeyLast4", keySet ? setting.getGhCedilinkSecretKeyLast4() : null);
-        out.put("webhookSecretSet", whSet);
-        out.put("webhookSecretLast4", whSet ? setting.getGhCedilinkWebhookSecretLast4() : null);
-        return out;
-    }
-
-    /**
-     * Decrypted branch CediLink keys for the eye toggle in the SA Gateways
-     * tab. Super-admin only, own branch. Audit-logged (set/unset + last4
-     * only — the values are returned to the caller and never logged).
-     */
-    public Map<String, Object> revealCediLinkKeys(User sa) {
-        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
-            throw ApiException.forbidden("Only a super admin can view their branch CediLink keys.");
-        }
-        var setting = settingRepo.findBySuperAdminId(sa.getId()).orElse(null);
-        var status = cediLinkKeyStatus(sa.getId());
-        auditService.log(sa.getId(), "REVEAL_CEDILINK_KEYS", "branch_gateway_settings",
-                setting == null ? null : setting.getId(),
-                Map.of("secretKeySet", status.get("secretKeySet"),
-                        "secretKeyLast4", String.valueOf(status.get("secretKeyLast4")),
-                        "webhookSecretSet", status.get("webhookSecretSet")),
-                Map.of(), null);
-        var out = new LinkedHashMap<String, Object>();
-        out.put("secretKey", branchCediLinkSecretKey(sa.getId()).orElse(null));
-        out.put("webhookSecret", branchCediLinkWebhookSecret(sa.getId()).orElse(null));
-        return out;
-    }
-
-    /**
-     * Direct super-admin write of their OWN CediLink credentials for Ghana
-     * deposits on their branch. Blank fields keep their current value;
-     * clear=true wipes both halves back to the platform keys. Values are
-     * encrypted before storage; audit logs carry only set/unset + last4,
-     * never a value. CediLink needs BOTH halves: the secret key (Bearer
-     * auth) creates intents, and the webhook secret verifies settlement
-     * webhooks (HMAC) — a key without its webhook secret creates payments
-     * that can never settle by webhook, so both-or-neither.
-     */
-    @Transactional
-    // v254: evict BEFORE the save runs, so any re-read inside this call
-    // (and every deposit-path read after it) sees the new keys, never a
-    // cached old one. The v246 save-verify re-reads the row directly and
-    // is unaffected by the cache either way.
-    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
-    public Map<String, Object> setCediLinkKeys(User sa, String secretKey, String webhookSecret, boolean clear) {
-        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
-            throw ApiException.forbidden("Only a super admin can set CediLink credentials for their branch.");
-        }
-        var setting = settingRepo.findBySuperAdminId(sa.getId())
-                .orElseGet(() -> BranchGatewaySetting.builder()
-                        .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
-        var before = cediLinkKeyStatus(sa.getId());
-        if (clear) {
-            setting.setGhCedilinkSecretKey(null);
-            setting.setGhCedilinkSecretKeyLast4(null);
-            setting.setGhCedilinkWebhookSecret(null);
-            setting.setGhCedilinkWebhookSecretLast4(null);
-        } else {
-            String ks = requireKeySecret();
-            boolean touched = false;
-            if (secretKey != null && !secretKey.isBlank()) {
-                String v = secretKey.trim();
-                try {
-                    setting.setGhCedilinkSecretKey(GatewaySecretCrypto.encrypt(v, ks));
-                } catch (Exception e) {
-                    throw ApiException.badRequest("Could not store the secret key.");
-                }
-                setting.setGhCedilinkSecretKeyLast4(v.length() <= 4 ? v : v.substring(v.length() - 4));
-                touched = true;
-            }
-            if (webhookSecret != null && !webhookSecret.isBlank()) {
-                String v = webhookSecret.trim();
-                try {
-                    setting.setGhCedilinkWebhookSecret(GatewaySecretCrypto.encrypt(v, ks));
-                } catch (Exception e) {
-                    throw ApiException.badRequest("Could not store the webhook secret.");
-                }
-                setting.setGhCedilinkWebhookSecretLast4(v.length() <= 4 ? v : v.substring(v.length() - 4));
-                touched = true;
-            }
-            if (!touched) {
-                throw ApiException.badRequest("Enter a secret key, a webhook secret, or use Remove to go back to the platform keys.");
-            }
-        }
-        boolean finalKey = setting.getGhCedilinkSecretKey() != null && !setting.getGhCedilinkSecretKey().isBlank();
-        boolean finalWh = setting.getGhCedilinkWebhookSecret() != null && !setting.getGhCedilinkWebhookSecret().isBlank();
-        if (finalKey != finalWh) {
-            throw ApiException.badRequest("Save both the secret key and the webhook secret together — a key without its webhook secret creates payments that can never settle by webhook.");
-        }
-        setting.setUpdatedBy(sa.getId());
-        setting.setUpdatedAt(Instant.now());
-        var saved = settingRepo.save(setting);
-        var after = cediLinkKeyStatus(sa.getId());
-        auditService.log(sa.getId(), "SET_CEDILINK_KEYS", "branch_gateway_settings", saved.getId(),
-                Map.of("secretKeySet", before.get("secretKeySet"),
-                        "secretKeyLast4", String.valueOf(before.get("secretKeyLast4")),
-                        "webhookSecretSet", before.get("webhookSecretSet")),
-                Map.of("secretKeySet", after.get("secretKeySet"),
-                        "secretKeyLast4", String.valueOf(after.get("secretKeyLast4")),
-                        "webhookSecretSet", after.get("webhookSecretSet")), null);
-        return after;
-    }
-
-    /** Decrypted branch CediLink secret key, or empty when unset/unreadable. */
-    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
-    // status polls resolve keys every 250ms. Evicted on every key save.
-    // NOTE: Spring does not cache an empty Optional, so an unset key still
-    // reads the row per call; a SET key is the hot path and is cached.
-    @Cacheable(value = "gatewayKeys", key = "'cd-branch-secret:' + #saId")
-    public Optional<String> branchCediLinkSecretKey(UUID saId) {
-        try {
-            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
-            var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
-            if (setting == null || setting.getGhCedilinkSecretKey() == null
-                    || setting.getGhCedilinkSecretKey().isBlank()) return Optional.empty();
-            return Optional.of(GatewaySecretCrypto.decrypt(setting.getGhCedilinkSecretKey(), gatewayKeySecret));
-        } catch (Exception e) {
-            return Optional.empty();
-        }
-    }
-
-    /** Decrypted branch CediLink webhook secret, or empty when unset/unreadable. */
-    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
-    // status polls resolve keys every 250ms. Evicted on every key save.
-    // NOTE: Spring does not cache an empty Optional, so an unset key still
-    // reads the row per call; a SET key is the hot path and is cached.
-    @Cacheable(value = "gatewayKeys", key = "'cd-branch-webhook:' + #saId")
-    public Optional<String> branchCediLinkWebhookSecret(UUID saId) {
-        try {
-            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
-            var setting = settingRepo.findBySuperAdminId(saId).orElse(null);
-            if (setting == null || setting.getGhCedilinkWebhookSecret() == null
-                    || setting.getGhCedilinkWebhookSecret().isBlank()) return Optional.empty();
-            return Optional.of(GatewaySecretCrypto.decrypt(setting.getGhCedilinkWebhookSecret(), gatewayKeySecret));
-        } catch (Exception e) {
-            return Optional.empty();
-        }
-    }
-
-    /** Masked PLATFORM CediLink key status only — the values are never returned. */
-    public Map<String, Object> platformCediLinkKeyStatus() {
-        var row = platformKeyRepo.findById("CEDILINK").orElse(null);
-        boolean keySet = row != null
-                && row.getEncryptedSecretKey() != null
-                && !row.getEncryptedSecretKey().isBlank();
-        boolean whSet = row != null
-                && row.getEncryptedWebhookSecret() != null
-                && !row.getEncryptedWebhookSecret().isBlank();
-        var out = new LinkedHashMap<String, Object>();
-        out.put("secretKeySet", keySet);
-        out.put("secretKeyLast4", keySet ? row.getSecretKeyLast4() : null);
-        out.put("webhookSecretSet", whSet);
-        out.put("webhookSecretLast4", whSet ? row.getWebhookSecretLast4() : null);
-        return out;
-    }
-
-    /**
-     * Site-owner write of the PLATFORM (general) CediLink secret key +
-     * webhook secret. Used when a branch has NOT set its own keys.
-     * clear=true deletes the row and goes back to the env keys. Encrypted
-     * before storage; audit logs carry only set/unset + last4, never the
-     * values. Both halves are saved together, like the branch keys.
-     */
-    @Transactional
-    // v254: evict BEFORE the save runs, so any re-read inside this call
-    // (and every deposit-path read after it) sees the new keys, never a
-    // cached old one. The v246 save-verify re-reads the row directly and
-    // is unaffected by the cache either way.
-    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
-    public Map<String, Object> setPlatformCediLinkKey(User owner, String secretKey, String webhookSecret, boolean clear) {
-        if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
-            throw ApiException.forbidden("Only the site owner can set the platform CediLink keys.");
-        }
-        var before = platformCediLinkKeyStatus();
-        if (clear) {
-            platformKeyRepo.deleteById("CEDILINK");
-        } else {
-            String ks = requireKeySecret();
-            var existing = platformKeyRepo.findById("CEDILINK").orElse(null);
-            // Start from the saved row (a blank field keeps its current
-            // value); then the final row must have both halves or neither.
-            String encKey = existing == null ? null : existing.getEncryptedSecretKey();
-            String last4Key = existing == null ? null : existing.getSecretKeyLast4();
-            String encWh = existing == null ? null : existing.getEncryptedWebhookSecret();
-            String last4Wh = existing == null ? null : existing.getWebhookSecretLast4();
-            try {
-                if (secretKey != null && !secretKey.isBlank()) {
-                    String v = secretKey.trim();
-                    encKey = GatewaySecretCrypto.encrypt(v, ks);
-                    last4Key = v.length() <= 4 ? v : v.substring(v.length() - 4);
-                }
-                if (webhookSecret != null && !webhookSecret.isBlank()) {
-                    String v = webhookSecret.trim();
-                    encWh = GatewaySecretCrypto.encrypt(v, ks);
-                    last4Wh = v.length() <= 4 ? v : v.substring(v.length() - 4);
-                }
-            } catch (Exception e) {
-                throw ApiException.badRequest("Could not store the CediLink keys.");
-            }
-            if ((encKey == null || encKey.isBlank()) != (encWh == null || encWh.isBlank())) {
-                throw ApiException.badRequest("Save both the secret key and the webhook secret together — a key without its webhook secret creates payments that can never settle by webhook.");
-            }
-            if (encKey == null || encKey.isBlank()) {
-                throw ApiException.badRequest("Enter the CediLink secret key and webhook secret, or use Remove to go back to the env keys.");
-            }
-            platformKeyRepo.save(PlatformGatewayKey.builder()
-                    .gateway("CEDILINK")
-                    .encryptedSecretKey(encKey)
-                    .secretKeyLast4(last4Key)
-                    .encryptedWebhookSecret(encWh)
-                    .webhookSecretLast4(last4Wh)
-                    .updatedAt(Instant.now())
-                    .build());
-        }
-        var after = platformCediLinkKeyStatus();
-        auditService.log(owner.getId(), "SET_PLATFORM_CEDILINK_KEYS", "platform_gateway_keys", null,
-                Map.of("secretKeySet", before.get("secretKeySet"),
-                        "secretKeyLast4", String.valueOf(before.get("secretKeyLast4")),
-                        "webhookSecretSet", before.get("webhookSecretSet")),
-                Map.of("secretKeySet", after.get("secretKeySet"),
-                        "secretKeyLast4", String.valueOf(after.get("secretKeyLast4")),
-                        "webhookSecretSet", after.get("webhookSecretSet")), null);
-        return after;
-    }
-
-    /** Decrypted PLATFORM CediLink secret key, or empty when unset/unreadable. */
-    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
-    // status polls resolve keys every 250ms. Evicted on every key save.
-    // NOTE: Spring does not cache an empty Optional, so an unset key still
-    // reads the row per call; a SET key is the hot path and is cached.
-    @Cacheable(value = "gatewayKeys", key = "'cd-platform-secret'")
-    public Optional<String> platformCediLinkSecretKey() {
-        try {
-            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
-            var row = platformKeyRepo.findById("CEDILINK").orElse(null);
-            if (row == null || row.getEncryptedSecretKey() == null
-                    || row.getEncryptedSecretKey().isBlank()) return Optional.empty();
-            return Optional.of(GatewaySecretCrypto.decrypt(row.getEncryptedSecretKey(), gatewayKeySecret));
-        } catch (Exception e) {
-            return Optional.empty();
-        }
-    }
-
-    /** Decrypted PLATFORM CediLink webhook secret, or empty when unset/unreadable. */
-    // v254: cached 60s in "gatewayKeys" (see CacheConfig) — the deposit
-    // status polls resolve keys every 250ms. Evicted on every key save.
-    // NOTE: Spring does not cache an empty Optional, so an unset key still
-    // reads the row per call; a SET key is the hot path and is cached.
-    @Cacheable(value = "gatewayKeys", key = "'cd-platform-webhook'")
-    public Optional<String> platformCediLinkWebhookSecret() {
-        try {
-            if (gatewayKeySecret == null || gatewayKeySecret.isBlank()) return Optional.empty();
-            var row = platformKeyRepo.findById("CEDILINK").orElse(null);
-            if (row == null || row.getEncryptedWebhookSecret() == null
-                    || row.getEncryptedWebhookSecret().isBlank()) return Optional.empty();
-            return Optional.of(GatewaySecretCrypto.decrypt(row.getEncryptedWebhookSecret(), gatewayKeySecret));
-        } catch (Exception e) {
-            return Optional.empty();
-        }
-    }
-
-    /**
-     * Decrypted platform CediLink keys for the eye toggle in the owner
-     * panel. Site-owner only. Audit-logged (set/unset + last4 only).
-     */
-    public Map<String, Object> revealPlatformCediLinkKeys(User owner) {
-        if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
-            throw ApiException.forbidden("Only the site owner can view the platform CediLink keys.");
-        }
-        var status = platformCediLinkKeyStatus();
-        auditService.log(owner.getId(), "REVEAL_PLATFORM_CEDILINK_KEYS", "platform_gateway_keys", null,
-                Map.of("secretKeySet", status.get("secretKeySet"),
-                        "secretKeyLast4", String.valueOf(status.get("secretKeyLast4")),
-                        "webhookSecretSet", status.get("webhookSecretSet")),
-                Map.of(), null);
-        var out = new LinkedHashMap<String, Object>();
-        out.put("secretKey", platformCediLinkSecretKey().orElse(null));
-        out.put("webhookSecret", platformCediLinkWebhookSecret().orElse(null));
-        return out;
-    }
-
-    // ─── DuoSend keys (v220) — mirrors the CediLink block above ─────────────
+    // ─── DuoSend keys (v220) — mirrors the AkwaPay keys block above ─────────
     // Branch secret key + webhook secret, both-or-neither; platform keys
     // the same, set by the site owner. Resolution order everywhere:
     // branch -> platform DB -> env.
@@ -1192,7 +892,7 @@ public class GatewayService {
      * never a value. DuoSend needs BOTH halves: the secret key (Bearer
      * auth) creates intents, and the webhook secret verifies settlement
      * webhooks (HMAC) — a key without its webhook secret creates payments
-     * that can never settle by webhook, so both-or-neither like CediLink.
+     * that can never settle by webhook, so both-or-neither.
      */
     @Transactional
     // v254: evict BEFORE the save runs, so any re-read inside this call
@@ -1951,8 +1651,14 @@ public class GatewayService {
         row.put("id", r.getId().toString());
         row.put("superAdminId", r.getSuperAdminId().toString());
         userRepo.findById(r.getSuperAdminId()).ifPresent(sa -> row.put("superAdminEmail", sa.getEmail()));
-        row.put("ghGateway", r.getGhGateway());
-        row.put("ngGateway", r.getNgGateway());
+        // v269: heal a stored gateway that is no longer allowed to the
+        // platform default for display, like activeFor()/branches().
+        String gh = r.getGhGateway();
+        if (!ALLOWED_GH.contains(gh)) gh = platformDefaultGh();
+        row.put("ghGateway", gh);
+        String ng = r.getNgGateway();
+        if (!ALLOWED_NG.contains(ng)) ng = platformDefaultNg();
+        row.put("ngGateway", ng);
         row.put("status", r.getStatus());
         row.put("requestedAt", r.getRequestedAt() == null ? null : r.getRequestedAt().toString());
         row.put("decidedBy", r.getDecidedBy() == null ? null : r.getDecidedBy().toString());
@@ -2022,7 +1728,14 @@ public class GatewayService {
             throw ApiException.badRequest("This request was already decided: " + req.getStatus());
         }
         var before = activeFor(userRepo.findById(req.getSuperAdminId()).orElse(null));
-        var setting = applySetting(owner, req.getSuperAdminId(), req.getGhGateway(), req.getNgGateway(), before);
+        // v269: a stale pending request for a since-removed gateway must
+        // never write that dead gateway back — heal to the platform
+        // default, the same heal activeFor() applies for deposits.
+        String gh = req.getGhGateway();
+        if (!ALLOWED_GH.contains(gh)) gh = platformDefaultGh();
+        String ng = req.getNgGateway();
+        if (!ALLOWED_NG.contains(ng)) ng = platformDefaultNg();
+        var setting = applySetting(owner, req.getSuperAdminId(), gh, ng, before);
         req.setStatus("APPROVED");
         req.setDecidedBy(owner.getId());
         req.setDecidedAt(Instant.now());
@@ -2075,8 +1788,8 @@ public class GatewayService {
 
     /**
      * Direct super-admin write of their OWN branch's gateways — no site
-     * owner approval. Ghana is any ALLOWED_GH gateway (AkwaPay, CediLink,
-     * DuoSend, Velora, MegaPay); Nigeria is MANUAL (manual bank transfer) or
+     * owner approval. Ghana is any ALLOWED_GH gateway (AkwaPay, DuoSend,
+     * Velora, MegaPay); Nigeria is MANUAL (manual bank transfer) or
      * FLUTTERWAVE (Flutterwave v3 + v4: bank transfer, USSD, card, Opay).
      * At least one side must be supplied; the other side keeps its
      * current value. A pending gateway request is left alone: the owner
@@ -2091,7 +1804,7 @@ public class GatewayService {
         String ghV = null, ngV = null;
         if (gh != null && !gh.isBlank()) {
             // v160: restored the v148 fix (v152's stale base reverted it to
-            // AKWAPAY-only, so the SA toggle to CediLink 400'd live).
+            // AKWAPAY-only, so an SA gateway toggle 400'd live).
             // Validate against ALLOWED_GH like every other setter, via optGh.
             ghV = optGh(gh);
         }

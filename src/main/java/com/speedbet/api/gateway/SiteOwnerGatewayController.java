@@ -95,7 +95,7 @@ public class SiteOwnerGatewayController {
 
     /**
      * Site owner sets the platform default gateways (v216).
-     * Body: {"ghGateway": "CEDILINK", "ngGateway": "GMP"} — either may be
+     * Body: {"ghGateway": "AKWAPAY", "ngGateway": "GMP"} — either may be
      * omitted (leave as-is). Branches with no explicit setting pick the
      * new default up immediately; branches with their own setting are
      * untouched, and an SA can still override their own branch.
@@ -112,44 +112,10 @@ public class SiteOwnerGatewayController {
     @GetMapping("/platform-keys")
     public ResponseEntity<ApiResponse<Map<String, Object>>> platformKeys() {
         var out = new LinkedHashMap<String, Object>();
-        out.put("cediLinkKeys", gatewayService.platformCediLinkKeyStatus());
         out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
         out.put("veloraKeys", gatewayService.platformVeloraKeyStatus());
         out.put("megaPayKeys", gatewayService.platformMegaPayKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
-    }
-
-    /**
-     * Site-owner write of the PLATFORM (general) CediLink secret key +
-     * webhook secret. Body: {"secretKey": "sk_live_...", "webhookSecret":
-     * "..."} to set, or {"clear": true} to remove them and go back to the
-     * env keys. These are the keys used when a branch has NOT set its own
-     * — the general keys for the whole platform, set from the app with no
-     * server access needed. CediLink is the platform/default Ghana
-     * gateway, so this is the key that runs deposits for every branch
-     * that has not set its own.
-     */
-    @PutMapping("/platform-keys/cedilink")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformCediLinkKey(
-            @AuthenticationPrincipal User owner,
-            @RequestBody Map<String, Object> req) {
-        boolean clear = Boolean.TRUE.equals(req.get("clear"));
-        String secretKey = req.get("secretKey") == null ? null : String.valueOf(req.get("secretKey"));
-        String webhookSecret = req.get("webhookSecret") == null ? null : String.valueOf(req.get("webhookSecret"));
-        return ResponseEntity.ok(ApiResponse.ok(
-                gatewayService.setPlatformCediLinkKey(owner, secretKey, webhookSecret, clear),
-                clear ? "Platform CediLink keys removed — deposits now use the env keys."
-                        : "Platform CediLink keys saved."));
-    }
-
-    /**
-     * Decrypted platform CediLink keys for the eye toggle in the owner
-     * panel. Site-owner only, audit-logged in the service.
-     */
-    @GetMapping("/platform-keys/cedilink/reveal")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformCediLinkKeys(
-            @AuthenticationPrincipal User owner) {
-        return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformCediLinkKeys(owner)));
     }
 
     /**
