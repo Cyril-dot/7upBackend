@@ -15,11 +15,12 @@ import java.util.Map;
 
 /**
  * Super admin side of the gateway workflow: the admin sets their OWN
- * branch gateways directly (Ghana AkwaPay, Nigeria manual bank transfer)
- * via /direct below — no site-owner approval. The legacy /request
- * endpoint still creates a PENDING request for the owner to approve or
- * reject, and the owner can still override any branch directly (see
- * SiteOwnerGatewayController).
+ * branch gateways directly (Ghana AkwaPay/DuoSend/Velora/MegaPay,
+ * Nigeria manual bank transfer or Flutterwave) via /direct below — no
+ * site-owner approval, and the direct set supersedes any pending
+ * request (v270). The legacy /request endpoint still creates a PENDING
+ * request for the owner to approve or reject, and the owner can still
+ * override any branch directly (see SiteOwnerGatewayController).
  */
 @RestController
 @RequestMapping("/api/super-admin/gateway")
@@ -54,6 +55,13 @@ public class SuperAdminGatewayController {
         out.put("veloraKeys", gatewayService.veloraKeyStatus(actor.getId()));
         out.put("megaPayKeys", gatewayService.megaPayKeyStatus(actor.getId()));
         out.put("megaPayPlatformKeys", gatewayService.platformMegaPayKeyStatus());
+        // v270: platform credential status for every Ghana gateway, so
+        // the SA tab can tell yours / platform / none and mark a
+        // selected gateway with no keys anywhere NOT LIVE instead of
+        // claiming platform keys unchecked. Masked presence only.
+        out.put("ghanaPlatformKeys", gatewayService.platformGhanaKeyStatus());
+        out.put("duoSendPlatformKeys", gatewayService.platformDuoSendKeyStatus());
+        out.put("veloraPlatformKeys", gatewayService.platformVeloraKeyStatus());
         out.put("depositsEnabled", gatewayService.depositsEnabledFor(actor));
         out.put("pendingRequest", pending);
         out.put("allowedGh", GatewayService.ALLOWED_GH);
@@ -72,8 +80,9 @@ public class SuperAdminGatewayController {
     }
 
     /**
-     * Direct set of the branch's OWN gateways — Ghana AkwaPay and/or
-     * Nigeria manual bank transfer. Goes live immediately for every user
+     * Direct set of the branch's OWN gateways — Ghana
+     * AkwaPay/DuoSend/Velora/MegaPay and/or Nigeria manual bank
+     * transfer or Flutterwave. Goes live immediately for every user
      * on this super admin's branch. Plain ADMINs and the site owner are
      * refused by requireSuperAdmin.
      */

@@ -28,13 +28,16 @@ import java.util.concurrent.TimeUnit;
 /**
  * Super-admin gateway workflow, with the owner's measures in place:
  *
- *  1. A super admin DECIDES (requests) — their request never touches
- *     deposits. The branch keeps its active gateways until the owner acts.
+ *  1. A super admin DECIDES — directly for their own branch
+ *     (setOwnGateways, live immediately), or by request for the owner
+ *     to approve. A request alone never touches deposits.
  *  2. The site owner SETS — by approving a request, or by setting a
- *     branch directly. Only that write changes BranchGatewaySetting.
+ *     branch directly. Only a direct write (owner or super admin)
+ *     changes BranchGatewaySetting.
  *  3. One pending request per super admin, so no stale approve can
- *     overwrite a newer owner decision. A direct owner set supersedes
- *     (rejects) any pending request for that branch.
+ *     overwrite a newer decision. ANY direct set — owner's or the
+ *     super admin's own (v270) — supersedes (rejects) any pending
+ *     request for that branch.
  *  4. Every owner write is audit-logged with before/after gateways.
  *  5. Users with no branch super admin, and branches with no setting
  *     yet, fall back to the platform defaults (GH AKWAPAY, NG GMP) —
@@ -112,6 +115,30 @@ public class GatewayService {
     // Ghana deposit default for branches with no saved setting.
     @Value("${app.platform.min-deposit-amount:50}")
     private BigDecimal platformMinDepositGh;
+
+    // v270: env credential PRESENCE for the platform key status below.
+    // Resolution everywhere is branch -> platform DB -> env, so a status
+    // that only looked at the DB row would call a gateway NOT LIVE while
+    // env keys are actually serving deposits. Only set/unset ever leaves
+    // this class — the values are never returned or logged.
+    @Value("${app.akwapay.secret-key:}")
+    private String envAkwaPaySecretKey;
+    @Value("${app.akwapay.webhook-secret:}")
+    private String envAkwaPayWebhookSecret;
+    @Value("${app.duosend.secret-key:}")
+    private String envDuoSendSecretKey;
+    @Value("${app.duosend.webhook-secret:}")
+    private String envDuoSendWebhookSecret;
+    @Value("${POTPAY_SECRET_KEY:}")
+    private String envVeloraSecretKey;
+    @Value("${VELORA_APPROVED_DOMAIN:}")
+    private String envVeloraDomain;
+    @Value("${MEGAPAY_SECRET_KEY:}")
+    private String envMegaPaySecretKey;
+
+    private static boolean present(String v) {
+        return v != null && !v.isBlank();
+    }
 
     // ─── Validation ────────────────────────────────────────────────────
 
@@ -645,6 +672,25 @@ public class GatewayService {
     }
 
     /**
+     * v270: masked PLATFORM AkwaPay credential status. There is no
+     * platform DB row for AkwaPay — the platform key IS the env pair
+     * (AKWAPAY_SECRET_KEY + AKWAPAY_WEBHOOK_SECRET, read by
+     * AkwaPayController) — so this reports env presence only, never a
+     * value. usable = both halves present, matching the branch rule.
+     */
+    public Map<String, Object> platformGhanaKeyStatus() {
+        boolean keySet = present(envAkwaPaySecretKey);
+        boolean whSet = present(envAkwaPayWebhookSecret);
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", keySet);
+        out.put("webhookSecretSet", whSet);
+        out.put("envSecretSet", keySet);
+        out.put("envWebhookSecretSet", whSet);
+        out.put("usable", keySet && whSet);
+        return out;
+    }
+
+    /**
      * Direct super-admin write of their OWN AkwaPay credentials for
      * Ghana deposits on their branch. Blank fields keep their current
      * value; clear=true wipes both halves back to the platform key.
@@ -1009,6 +1055,13 @@ public class GatewayService {
         out.put("secretKeyLast4", keySet ? row.getSecretKeyLast4() : null);
         out.put("webhookSecretSet", whSet);
         out.put("webhookSecretLast4", whSet ? row.getWebhookSecretLast4() : null);
+        // v270: env pair also serves deposits (branch -> platform DB ->
+        // env), so usable covers both. Presence only, never values.
+        boolean envKey = present(envDuoSendSecretKey);
+        boolean envWh = present(envDuoSendWebhookSecret);
+        out.put("envSecretSet", envKey);
+        out.put("envWebhookSecretSet", envWh);
+        out.put("usable", (keySet && whSet) || (envKey && envWh));
         return out;
     }
 
@@ -1307,6 +1360,15 @@ public class GatewayService {
         out.put("secretKeySet", keySet);
         out.put("secretKeyLast4", keySet ? row.getSecretKeyLast4() : null);
         out.put("domain", row == null ? null : row.getApprovedDomain());
+        // v270: env pair (POTPAY_SECRET_KEY + VELORA_APPROVED_DOMAIN)
+        // also serves deposits. Presence only, never values; the env
+        // domain is a hostname, safe to show like the DB domain.
+        boolean envKey = present(envVeloraSecretKey);
+        boolean envDom = present(envVeloraDomain);
+        out.put("envSecretSet", envKey);
+        out.put("envDomain", envDom ? envVeloraDomain.trim() : null);
+        out.put("usable", (keySet && row != null && present(row.getApprovedDomain()))
+                || (envKey && envDom));
         return out;
     }
 
@@ -1551,6 +1613,10 @@ public class GatewayService {
         out.put("secretKeySet", keySet);
         out.put("secretKeyLast4", keySet ? row.getSecretKeyLast4() : null);
         out.put("mode", keySet ? row.getKeyMode() : null);
+        // v270: env secret (MEGAPAY_SECRET_KEY) also serves deposits.
+        boolean envKey = present(envMegaPaySecretKey);
+        out.put("envSecretSet", envKey);
+        out.put("usable", keySet || envKey);
         return out;
     }
 
@@ -1711,12 +1777,24 @@ public class GatewayService {
         return persisted;
     }
 
-    private void supersedePending(User owner, UUID saId) {
+    /**
+     * Reject every PENDING request for this branch, decided by the actor
+     * whose direct set supersedes it (site owner via setDirect, or the
+     * super admin themselves via setOwnGateways — v270). Audit-logged per
+     * request so the trail shows why a pending request died.
+     */
+    private void supersedePending(User actor, UUID saId) {
         for (var pending : requestRepo.findAllBySuperAdminIdAndStatus(saId, "PENDING")) {
             pending.setStatus("REJECTED");
-            pending.setDecidedBy(owner.getId());
+            pending.setDecidedBy(actor.getId());
             pending.setDecidedAt(Instant.now());
             requestRepo.save(pending);
+            auditService.log(actor.getId(), "SUPERSEDE_GATEWAY_REQUEST", "gateway_requests",
+                    pending.getId(),
+                    Map.of("status", "PENDING",
+                            "ghGateway", String.valueOf(pending.getGhGateway()),
+                            "ngGateway", String.valueOf(pending.getNgGateway())),
+                    Map.of("status", "REJECTED"), null);
         }
     }
 
@@ -1792,9 +1870,15 @@ public class GatewayService {
      * Velora, MegaPay); Nigeria is MANUAL (manual bank transfer) or
      * FLUTTERWAVE (Flutterwave v3 + v4: bank transfer, USSD, card, Opay).
      * At least one side must be supplied; the other side keeps its
-     * current value. A pending gateway request is left alone: the owner
-     * can still approve/reject it, and an approval would then overwrite
-     * this direct set — the owner remains the final override.
+     * current value.
+     *
+     * v270: a direct set SUPERSEDES any pending gateway request for
+     * this branch (REJECTED, decidedBy = this super admin, audit),
+     * mirroring the owner's setDirect. Before, the pending request was
+     * left alive, so the owner approving that stale request later
+     * silently overwrote the super admin's direct toggle (DuoSend
+     * flipping back to AkwaPay with no one touching the toggle). The
+     * owner can still override the branch directly at any time.
      */
     @Transactional
     public Map<String, Object> setOwnGateways(User sa, String gh, String ng) {
@@ -1817,6 +1901,9 @@ public class GatewayService {
         if (ghV == null && ngV == null) {
             throw ApiException.badRequest("Set at least one gateway (ghGateway or ngGateway).");
         }
+        // v270: supersede first, like owner setDirect — a stale pending
+        // approval must never resurrect the old gateway over this set.
+        supersedePending(sa, sa.getId());
         var setting = settingRepo.findBySuperAdminId(sa.getId())
                 .orElseGet(() -> BranchGatewaySetting.builder()
                         .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());

@@ -221,13 +221,30 @@ public class HierarchyService {
      * The super admin an admin belongs to, if any. Empty when the admin was
      * created by the site owner directly (owner-direct admins belong to no
      * super admin, so no super-admin commission applies to their users).
+     *
+     * v270: walk the createdByAdminId chain — an admin created by another
+     * admin (ADMIN -> ADMIN -> SUPER_ADMIN) belongs to that super admin's
+     * branch. Before, only a DIRECT super-admin parent resolved, so a
+     * deep-chain admin (and every user referred through them) fell back
+     * to the platform default gateway (AkwaPay) even when the branch had
+     * DuoSend selected. Only ADMIN links are traversed: a USER or
+     * SITE_OWNER link stops the walk (empty). A SUPER_ADMIN input
+     * resolves to itself, so a referral link owned by the super admin
+     * directly lands on their branch. Cycle + depth guards bound the
+     * walk; callers (GatewayService branch resolution,
+     * SupportTelegramService) both want exactly this branch owner.
      */
     public Optional<UUID> superAdminOfAdmin(UUID adminId) {
-        return userRepo.findById(adminId)
-                .filter(u -> u.getRole() == UserRole.ADMIN)
-                .map(User::getCreatedByAdminId)
-                .filter(parentId -> userRepo.findById(parentId)
-                        .map(p -> p.getRole() == UserRole.SUPER_ADMIN)
-                        .orElse(false));
+        if (adminId == null) return Optional.empty();
+        var seen = new HashSet<UUID>();
+        UUID currentId = adminId;
+        for (int depth = 0; depth < 20 && currentId != null && seen.add(currentId); depth++) {
+            var current = userRepo.findById(currentId).orElse(null);
+            if (current == null) return Optional.empty();
+            if (current.getRole() == UserRole.SUPER_ADMIN) return Optional.of(current.getId());
+            if (current.getRole() != UserRole.ADMIN) return Optional.empty();
+            currentId = current.getCreatedByAdminId();
+        }
+        return Optional.empty();
     }
 }
