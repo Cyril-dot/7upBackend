@@ -24,7 +24,7 @@ import java.util.Map;
 public class VersionController {
 
     /** Current backend release. Bump on every release. */
-    public static final String VERSION = "v270";
+    public static final String VERSION = "v271";
 
     @GetMapping
     public ResponseEntity<Map<String, Object>> version() {

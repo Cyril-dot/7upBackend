@@ -325,7 +325,17 @@ public class DuoSendController {
                 recordInitFailure("payment-in-progress", e.getMessage(), maskPhone(phone));
                 throw e;
             }
-            recordPhoneInitFailure(phone);
+            // v271: missing keys (our config) and upstream 5xx/timeout
+            // (provider outage) are not the number's fault — counting
+            // them blockaded the number for 1h after 5 tries, so the
+            // prompt stayed blocked even after keys were saved.
+            boolean noKeys = e.getMessage() != null
+                    && e.getMessage().startsWith("DuoSend is not set up");
+            if (!noKeys && e.getStatus().value() < 500) recordPhoneInitFailure(phone);
+            if (noKeys) {
+                recordInitFailure("no-keys", e.getMessage(), maskPhone(phone));
+                throw e;
+            }
             if (e.getStatus() == HttpStatus.PAYMENT_REQUIRED)
                 recordInitFailure("no-account", e.getMessage(), maskPhone(phone));
             else if (e.getStatus().value() >= 500)
@@ -333,6 +343,31 @@ public class DuoSendController {
             else
                 recordInitFailure("create-failed", e.getMessage(), maskPhone(phone));
             throw e;
+        }
+        // v271: some DuoSend responses wrap the intent in data — unwrap
+        // like verifyResult already does, or a good create reads as
+        // "no id" and the prompt the customer just got looks failed.
+        if (created.get("id") == null && created.get("data") instanceof Map<?, ?> dm) {
+            @SuppressWarnings("unchecked")
+            var inner = (Map<String, Object>) dm;
+            created = inner;
+        }
+        // v271: a created intent that is ALREADY failed/cancelled (or
+        // carries an error) will never send a prompt. Before, init
+        // ignored the created status and always returned PENDING, so
+        // the user sat on "Check your phone" for 5 minutes with no
+        // prompt and no reason — the reported bug. Surface the
+        // provider's reason verbatim now, like AkwaPay init does.
+        var createdStatus = created.get("status") != null
+                ? String.valueOf(created.get("status")).toLowerCase() : "";
+        if ("failed".equals(createdStatus) || "canceled".equals(createdStatus)
+                || "cancelled".equals(createdStatus) || created.get("error") != null) {
+            var why = extractFailureReason(created);
+            if (why == null) why = "DuoSend could not start the payment"
+                    + (createdStatus.isBlank() ? "." : " (status: " + createdStatus + ").");
+            recordInitFailure("create-failed", why, maskPhone(phone));
+            recordPhoneInitFailure(phone);
+            throw ApiException.badRequest(why);
         }
         var intentId = created.get("id") != null ? String.valueOf(created.get("id")) : null;
         var clientSecret = created.get("client_secret") != null ? String.valueOf(created.get("client_secret")) : null;
@@ -362,7 +397,11 @@ public class DuoSendController {
         var out = new LinkedHashMap<String, Object>();
         out.put("reference", reference);
         out.put("intentId", intentId);
-        out.put("status", "PENDING");
+        // v271: pass the provider's next_action through — a submit_otp
+        // intent shows the OTP box at once instead of waiting for the
+        // first status poll to discover it.
+        out.put("status", requiresOtp(created) ? "requires_otp" : "PENDING");
+        if (created.get("next_action") != null) out.put("next_action", created.get("next_action"));
         out.put("amount", amount);
         out.put("fee", fee);
         out.put("total", total);
@@ -501,11 +540,15 @@ public class DuoSendController {
         var out = new LinkedHashMap<String, Object>();
         out.put("credited", credited);
         out.put("status", status);
+        // v271: a failed poll carries the provider's own reason when it
+        // gave one — the generic line hid why no prompt/approval worked.
+        var failReason = "failed".equals(status) ? extractFailureReason(retrieved) : null;
         out.put("message", "success".equals(status)
                 ? (credited ? "Payment verified. Your wallet has been credited."
                             : "Payment was already processed.")
                 : "failed".equals(status)
-                        ? "Payment failed or was cancelled. No money left your account."
+                        ? (failReason != null ? failReason
+                                : "Payment failed or was cancelled. No money left your account.")
                         : "requires_otp".equals(status)
                                 ? "Enter the OTP sent to your phone to approve this payment."
                                 : "Payment is still pending.");
@@ -714,10 +757,34 @@ public class DuoSendController {
         if (actor == null || actor.getRole() != UserRole.SUPER_ADMIN)
             throw ApiException.forbidden("Only a super admin can run DuoSend diagnostics for their branch.");
         var out = new LinkedHashMap<String, Object>();
-        out.put("key", gatewayService.duoSendKeyStatus(actor.getId()));
+        var keyStatus = gatewayService.duoSendKeyStatus(actor.getId());
+        var platformStatus = gatewayService.platformDuoSendKeyStatus();
+        out.put("key", keyStatus);
         out.put("health", probeHealth());
-        out.put("account", probeAccount(actor));
+        var account = probeAccount(actor);
+        out.put("account", account);
         out.put("lastInitFailure", LAST_INIT_FAILURE.get());
+        // v271: the SA tab renders keySource/keyLast4/
+        // webhookSecretSource/webhookSecretLast4/baseUrl/verify — none
+        // were ever sent, so Test connection always showed a blank key
+        // and "unknown" check exactly when it was needed. Source follows
+        // the real resolution: branch -> platform DB -> env.
+        boolean branchKey = Boolean.TRUE.equals(keyStatus.get("secretKeySet"));
+        boolean platformKey = Boolean.TRUE.equals(platformStatus.get("secretKeySet"));
+        boolean envKey = Boolean.TRUE.equals(platformStatus.get("envSecretSet"));
+        out.put("keySource", branchKey ? "branch" : platformKey ? "platform"
+                : envKey ? "env" : "none");
+        out.put("keyLast4", branchKey ? keyStatus.get("secretKeyLast4")
+                : platformKey ? platformStatus.get("secretKeyLast4") : null);
+        boolean branchWh = Boolean.TRUE.equals(keyStatus.get("webhookSecretSet"));
+        boolean platformWh = Boolean.TRUE.equals(platformStatus.get("webhookSecretSet"));
+        boolean envWh = Boolean.TRUE.equals(platformStatus.get("envWebhookSecretSet"));
+        out.put("webhookSecretSource", branchWh ? "branch" : platformWh ? "platform"
+                : envWh ? "env" : "none");
+        out.put("webhookSecretLast4", branchWh ? keyStatus.get("webhookSecretLast4")
+                : platformWh ? platformStatus.get("webhookSecretLast4") : null);
+        out.put("baseUrl", baseUrl);
+        out.put("verify", account);
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
@@ -1027,6 +1094,37 @@ public class DuoSendController {
 
         if (result == null) throw new ApiException("DuoSend returned an empty response. Please try again.", HttpStatus.BAD_GATEWAY);
         return result;
+    }
+
+    /**
+     * v271: the provider's own failure reason from an intent body, as
+     * "code: message" when both exist (same shape as extractErrorMessage
+     * for HTTP errors). Looks at error{ code, message }, failure_reason,
+     * failure_message, message, detail — top level and under data.
+     * Null when the provider gave no reason.
+     */
+    @SuppressWarnings("unchecked")
+    private String extractFailureReason(Map<String, Object> body) {
+        if (body == null) return null;
+        var scopes = new java.util.ArrayList<Map<String, Object>>();
+        scopes.add(body);
+        if (body.get("data") instanceof Map<?, ?> dm) scopes.add((Map<String, Object>) dm);
+        for (var scope : scopes) {
+            if (scope.get("error") instanceof Map<?, ?> em) {
+                var emMap = (Map<String, Object>) em;
+                var m = emMap.get("message");
+                var code = emMap.get("code");
+                if (m != null && code != null) return code + ": " + m;
+                if (m != null && !String.valueOf(m).isBlank()) return String.valueOf(m);
+                if (code != null && !String.valueOf(code).isBlank()) return String.valueOf(code);
+            }
+            if (scope.get("error") instanceof String es && !es.isBlank()) return es;
+            for (var k : new String[]{"failure_reason", "failure_message", "message", "detail"}) {
+                var v = scope.get(k);
+                if (v != null && !String.valueOf(v).isBlank()) return String.valueOf(v);
+            }
+        }
+        return null;
     }
 
     /** DuoSend errors look like { "error": { "code": "...", "message": "..." } }.
