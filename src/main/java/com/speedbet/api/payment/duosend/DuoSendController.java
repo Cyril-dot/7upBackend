@@ -58,8 +58,8 @@ import java.util.regex.Pattern;
 
 /**
  * DuoSend (https://duosendapi-production.up.railway.app/v1) mobile-money
- * deposit integration — Ghana MoMo only (GHS). Mirrors the CediLink
- * controller (v215) exactly in structure; only the provider details
+ * deposit integration — Ghana MoMo only (GHS). Same structure as the
+ * other Ghana gateway controllers; only the provider details
  * differ (no /yebeck account check, no /momo step — creating the intent
  * IS the prompt).
  *
@@ -88,7 +88,7 @@ import java.util.regex.Pattern;
  * server API — no browser-scoped widget session — so the secret key
  * never leaves this backend. Do not move the intent call to the browser.
  *
- * Security model (mirrors CediLink):
+ * Security model:
  *  - Webhook identity = HMAC-SHA256 over "t.<raw body>", keyed with the
  *    webhook secret (header X-DuoSend-Signature: t=<unix>,v1=<hex>).
  *    Timestamps older than 300s are rejected. The secret is resolved
@@ -119,7 +119,7 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class DuoSendController {
 
-    // DEP_<32 hex userId without dashes>_<12 hex random> (same as CediLink)
+    // DEP_<32 hex userId without dashes>_<12 hex random>
     private static final Pattern REF_PATTERN = Pattern.compile("^DEP_([0-9a-f]{32})_[0-9a-f]{12}$");
 
     private static final Set<String> MTN_GH_PREFIXES = Set.of("024", "025", "053", "054", "055", "059");
@@ -214,8 +214,7 @@ public class DuoSendController {
     }
 
     // ─── Phone guard ──────────────────────────────────────────────────────────
-    // NOTE: no phone-guard code exists in the CediLink controller to copy —
-    // this is a fresh implementation of the stated rule (5 consecutive
+    // NOTE: the phone guard is a fresh implementation of the stated rule (5 consecutive
     // failed initiations on a number = blockade, 1st 1h, then 24h).
     // Keyed by the full normalized number: keying by the 3-digit prefix
     // alone would blockade every user on that network after any 5
@@ -373,7 +372,7 @@ public class DuoSendController {
     }
 
     // ─── Background verifier ────────────────────────────────────────────────
-    // Same shape as CediLink's: once init returns PENDING the intent is
+    // Once init returns PENDING the intent is
     // registered here; every 0.5s the verifier asks DuoSend itself and
     // credits on succeeded (same idempotent creditFromVerified the poll +
     // webhook use — a duplicate 409 is swallowed, so it can never

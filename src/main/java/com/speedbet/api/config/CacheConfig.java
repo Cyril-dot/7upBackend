@@ -34,8 +34,8 @@ public class CacheConfig {
                 build("futureMatches",      300,   500),
                 build("predictions",        3600,  500),
                 build("adminKpis",          60,    200),
-                /* v254: decrypted gateway keys (branch + platform, CediLink /
-                   DuoSend / Velora / AkwaPay). The deposit status polls
+                /* v254: decrypted gateway keys (branch + platform, DuoSend /
+                   Velora / MegaPay / AkwaPay). The deposit status polls
                    resolve keys every 250ms, so a 60s cache cuts the settings-
                    row read + AES decrypt per poll to one per minute. Evicted
                    on every key save (see GatewayService), so a save is live
