@@ -344,6 +344,8 @@ public class GatewayService {
         out.put("branchSuperAdminId", saId.map(UUID::toString).orElse(null));
         if (saId.isEmpty()) {
             out.put("ghGateway", platformDefaultGh());
+            // v271: can the selected gateway actually start a deposit?
+            out.put("ghGatewayLive", ghGatewayLiveFor(user, platformDefaultGh()));
             out.put("ngGateway", platformDefaultNg());
             out.put("ngManualBank", null);
             out.put("ghManualMomo", null);
@@ -359,6 +361,8 @@ public class GatewayService {
         String gh = setting == null ? platformDefaultGh() : setting.getGhGateway();
         if (!ALLOWED_GH.contains(gh)) gh = platformDefaultGh();
         out.put("ghGateway", gh);
+        // v271: can the selected gateway actually start a deposit?
+        out.put("ghGatewayLive", ghGatewayLiveFor(user, gh));
         // v263: same heal on the Nigeria side — a stored gateway that is
         // no longer allowed (the removed gateway) falls back to the
         // platform default instead of returning a dead choice. The stored
@@ -373,6 +377,53 @@ public class GatewayService {
         out.put("withdrawalGate", withdrawalGateOf(setting));
         out.put("isBranchDefault", setting == null);
         return out;
+    }
+
+    /**
+     * v271: whether the selected Ghana gateway can actually START a
+     * deposit for this user right now — the same branch -> platform DB
+     * -> env resolution (decrypted, so a saved-but-unreadable key does
+     * not count) each gateway's init uses. The deposit page reads this
+     * via activeFor() and, when false, plainly says the gateway is not
+     * live and disables Deposit BEFORE submit, instead of letting the
+     * user confirm a prompt that can never be sent and only then
+     * showing the missing-keys error. Boolean only — no key material,
+     * source or last4 leaves this class here. Webhook-secret presence
+     * is deliberately NOT required: the secret alone sends the prompt
+     * and the status poll / background verifier settle it, so blocking
+     * on a missing webhook secret would break working deposits.
+     */
+    public boolean ghGatewayLiveFor(User user, String gh) {
+        try {
+            var saId = resolveBranchSuperAdmin(user);
+            switch (gh == null ? "" : gh) {
+                case "DUOSEND":
+                    return (saId.isPresent() && branchDuoSendSecretKey(saId.get()).isPresent())
+                            || platformDuoSendSecretKey().isPresent()
+                            || present(envDuoSendSecretKey);
+                case "VELORA":
+                    return (saId.isPresent()
+                                && branchVeloraSecretKey(saId.get()).isPresent()
+                                && branchVeloraDomain(saId.get()).isPresent())
+                            || (platformVeloraSecretKey().isPresent()
+                                && platformVeloraDomain().isPresent())
+                            || (present(envVeloraSecretKey) && present(envVeloraDomain));
+                case "MEGAPAY":
+                    return (saId.isPresent()
+                                && branchMegaPaySecretKey(saId.get())
+                                        .map(k -> megaPayModeForSecret(k) != null).orElse(false))
+                            || platformMegaPaySecretKey()
+                                    .map(k -> megaPayModeForSecret(k) != null).orElse(false)
+                            || megaPayModeForSecret(envMegaPaySecretKey) != null;
+                default: // AKWAPAY (and GMP, which the deposit page routes as AkwaPay)
+                    return (saId.isPresent() && branchSecretKey(saId.get()).isPresent())
+                            || present(envAkwaPaySecretKey);
+            }
+        } catch (Exception e) {
+            // Never let a live-check failure break the deposit page:
+            // unknown reads as live, and init still surfaces its error.
+            return true;
+        }
     }
 
     // ─── Platform default gateways (v216, site-owner set) ──────────────
