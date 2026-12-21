@@ -1769,16 +1769,12 @@ public class GatewayService {
         return out;
     }
 
-    // ─── Payaza credentials (v276, codes hardcoded v277) ───────────────
+    // ─── Payaza credentials (v276; checkout since v278) ────────────────
     // Branch bundle (SA-set) else platform bundle (owner-set). No env
     // fallback: the guide's keys are panel-set, and inventing env names
     // would add an undocumented path. Public+secret are both-or-neither
     // for a bundle to count; tenant falls back branch -> platform.
-    // Ghana network codes are hardcoded from Payaza's bank-code sheet
-    // (GHS Mobile Money / GHS Mobile Money Collections tabs, read
-    // 21 Dec 2026): MTN MOBILE MONEY = MTN, VODAFONE CASH = VOD
-    // (Telecel), AIRTELTIGO MONEY = AIR. No panel input; any codes
-    // saved under v276 are ignored. Values are encrypted at rest;
+    // v278 checkout needs no network codes. Values are encrypted at rest;
     // status is masked only.
 
     public record PayazaCredentials(String publicKey, String secretKey,
@@ -1786,16 +1782,6 @@ public class GatewayService {
         public boolean usable() {
             return publicKey != null && !publicKey.isBlank()
                     && secretKey != null && !secretKey.isBlank();
-        }
-        /** Hardcoded Ghana customer_bank_code per network (v277). */
-        public String codeFor(String network) {
-            String n = network == null ? "" : network.trim().toUpperCase();
-            return switch (n) {
-                case "MTN" -> "MTN";
-                case "TELECEL", "VODAFONE" -> "VOD";
-                case "AT", "AIRTELTIGO" -> "AIR";
-                default -> null;
-            };
         }
     }
 

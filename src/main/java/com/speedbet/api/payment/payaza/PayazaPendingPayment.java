@@ -8,12 +8,14 @@ import java.time.Instant;
 import java.util.UUID;
 
 /**
- * A Payaza Ghana MoMo collection, saved BEFORE the process-collection
- * call (v276). Credit rule: server-to-server check-status must say
- * response_code 00 + transaction_status Completed with the exact
- * amount and GHS — response_code 09 (prompt sent) never credits.
- * Status is a plain string (PENDING, SUCCESS, FAILED), deliberately
- * NOT a Java enum. New table, so ddl-auto=update creates it.
+ * A Payaza Ghana checkout deposit, saved BEFORE the customer is
+ * redirected to the hosted Payment Page (v278). Credit rule:
+ * server-to-server merchant-reference status query must say
+ * Completed with the exact amount and GHS. Status is a plain
+ * string (PENDING, SUCCESS, FAILED), deliberately NOT a Java
+ * enum. network/bank_code stay null for checkout rows; set only
+ * on pre-v278 push rows, which settle via legacy check-status.
+ * Existing table, ddl-auto=update, no manual SQL.
  */
 @Entity
 @Table(name = "payaza_pending_payments")
@@ -41,11 +43,11 @@ public class PayazaPendingPayment {
     @Column(name = "phone_number", length = 20)
     private String phoneNumber;
 
-    /** MTN, TELECEL or AT. */
+    /** Legacy push rows only; null for checkout. */
     @Column(name = "network", length = 20)
     private String network;
 
-    /** SA-pasted Payaza bank code used for this collection. */
+    /** Legacy push rows only; null for checkout. */
     @Column(name = "bank_code", length = 30)
     private String bankCode;
 

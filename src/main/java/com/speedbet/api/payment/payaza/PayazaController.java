@@ -36,17 +36,22 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
- * Payaza Ghana MoMo collections (v276), from the guide exactly:
- * POST /subsidiary/collections/v1/process-collection sends the MoMo
- * prompt (response_code 09 = PENDING, prompt sent, NOT paid);
- * GET /subsidiary/collections/v1/check-status settles it — credit
- * only on 00 + Completed + exact amount + GHS, once only via the
- * wallet providerRef guard. The webhook (x-payaza-signature =
- * HMAC-SHA512 raw body, Base64) is signature-verified constant-time,
- * then re-verified server-to-server before any credit. Wallet credited
- * the FULL amount, no fee on top (fee rate not stated in the guide —
- * to confirm with Payaza). Collections outside Nigeria are enabled
- * on request only (go-live gate, stated in the SA panel).
+ * Payaza Ghana checkout deposits (v278; direct MoMo push v276-v277
+ * replaced at Chuks's order 21 Dec 2026). Hosted Payment Page:
+ * init saves the pending order and returns the exact
+ * https://payment.payaza.africa/ checkout URL (raw public key as
+ * merchant_key, connection_mode from tenant, GHS, our DEP_
+ * transaction_reference, redirect_url last =
+ * https://7up-six.vercel.app/#/wallet). Credit only after
+ * server-to-server merchant-reference status query says Completed
+ * with the exact amount + GHS, once only via the wallet
+ * providerRef guard; signed webhook (x-payaza-signature =
+ * HMAC-SHA512 raw body, Base64, constant-time) re-verifies the
+ * same way. Wallet credited the FULL amount, no fee on top.
+ * Abandoned checkout stays pending, then plain expiry after
+ * 60 minutes. Pre-v278 push orders (bank_code set) still settle
+ * via the legacy check-status path. Ghana/GHS checkout must be
+ * enabled on the Payaza account (go-live gate).
  */
 @Slf4j
 @RestController
@@ -55,6 +60,7 @@ public class PayazaController {
 
     private static final Pattern REF_PATTERN = Pattern.compile("^DEP_([0-9a-f]{32})_[0-9a-f]{12}$");
     private static final Duration RECONCILE_WINDOW = Duration.ofMinutes(60);
+    private static final Duration RECONCILE_LOOKBACK = Duration.ofMinutes(75);
     private static final int RECONCILE_BATCH = 50;
     private static final String WEBHOOK_URL =
             "https://sevenupbackend-v59c.onrender.com/api/webhooks/payaza";
@@ -66,8 +72,8 @@ public class PayazaController {
     private final PayazaClient client;
 
     // ═══════════════════════════════════════════════════════════════════
-    // Step 1 — Save the pending order, send the MoMo prompt
-    // POST /api/wallet/deposit/payaza/init {amount, phone, network, name}
+    // Step 1 — Save the pending order, return the checkout URL
+    // POST /api/wallet/deposit/payaza/init {amount}
     // ═══════════════════════════════════════════════════════════════════
     @PostMapping("/api/wallet/deposit/payaza/init")
     public ResponseEntity<ApiResponse<Map<String, Object>>> init(
@@ -75,34 +81,23 @@ public class PayazaController {
             @RequestBody Map<String, Object> req) {
         gatewayService.requireDepositsEnabled(user);
         var amount = extractValidAmount(user, req);
-        var phone233 = PayazaClient.ghana233(
-                req.get("phone") == null ? null : req.get("phone").toString());
-        if (phone233 == null) throw ApiException.badRequest("Enter your MoMo number.");
-        var network = normalizeNetwork(req.get("network") == null
-                ? (req.get("channel") == null ? null : req.get("channel").toString())
-                : req.get("network").toString());
-
-        String name = req.get("name") == null ? null : req.get("name").toString().trim();
-        if (name == null || name.isBlank()) {
-            name = ((user.getFirstName() == null ? "" : user.getFirstName()) + " "
-                    + (user.getLastName() == null ? "" : user.getLastName())).trim();
-        }
-        if (name.isBlank()) throw ApiException.badRequest("Enter the name on the MoMo account.");
-        if (name.length() > 120) name = name.substring(0, 120);
-
         var creds = gatewayService.payazaCredentialsFor(user);
         if (!creds.usable()) {
             throw ApiException.badRequest(
                     "Payaza is not set up for this branch yet — save the Payaza keys in the Gateways tab.");
         }
-        // v277: hardcoded Ghana code (MTN / VOD / AIR) — network is
-        // already validated above, so this is never null.
-        var bankCode = creds.codeFor(network);
-
-        String email = req.get("email") == null ? null : req.get("email").toString().trim();
-        if ((email == null || email.isBlank()) && user.getEmail() != null
-                && !user.getEmail().isBlank()) email = user.getEmail().trim();
-        if (email == null || email.isBlank()) email = phone233 + "@7upbet.local";
+        // Checkout page needs customer details; they come from the
+        // account record, never from deposit-form fields (amount only).
+        var phone233 = PayazaClient.ghana233(user.getPhone());
+        String first = user.getFirstName() == null ? "" : user.getFirstName().trim();
+        String last = user.getLastName() == null ? "" : user.getLastName().trim();
+        if (first.isBlank()) first = "7UP";
+        if (last.isBlank()) last = "Customer";
+        String name = (first + " " + last).trim();
+        if (name.length() > 120) name = name.substring(0, 120);
+        String email = user.getEmail() == null ? null : user.getEmail().trim();
+        if (email == null || email.isBlank())
+            email = (phone233 != null ? phone233 : "customer") + "@7upbet.local";
         if (email.length() > 200) email = email.substring(0, 200);
 
         var reference = buildReference(user.getId());
@@ -112,78 +107,20 @@ public class PayazaController {
                 .amount(amount)
                 .currency("GHS")
                 .phoneNumber(phone233)
-                .network(network)
-                .bankCode(bankCode)
                 .customerName(name)
                 .customerEmail(email)
                 .status("PENDING")
                 .credentialSource(creds.source())
                 .tenant(creds.tenant())
                 .build());
-        log.info("[Payaza][init] ref='{}' amount={} network={} tenant={} source={}",
-                reference, amount, network, creds.tenant(), creds.source());
-        return ResponseEntity.ok(ApiResponse.ok(processCollection(pending, creds)));
-    }
-
-    /** The process-collection call, body exactly per the guide. */
-    Map<String, Object> processCollection(PayazaPendingPayment pending, PayazaCredentials creds) {
-        var name = pending.getCustomerName() == null ? "" : pending.getCustomerName().trim();
-        int split = name.indexOf(' ');
-        var first = split > 0 ? name.substring(0, split) : name;
-        var last = split > 0 ? name.substring(split + 1).trim() : name;
-        if (last.isBlank()) last = first;
-
-        var body = new LinkedHashMap<String, Object>();
-        body.put("amount", pending.getAmount());
-        body.put("customer_number", pending.getPhoneNumber());
-        body.put("transaction_reference", pending.getReference());
-        body.put("transaction_description", "7UP BET deposit");
-        body.put("customer_bank_code", pending.getBankCode());
-        body.put("currency_code", "GHS");
-        body.put("customer_email", pending.getCustomerEmail());
-        body.put("customer_first_name", first);
-        body.put("customer_last_name", last);
-        body.put("customer_phone_number", pending.getPhoneNumber());
-        body.put("country_code", "GH");
-
-        PayazaClient.CallResult res;
-        try {
-            res = client.call(HttpMethod.POST, PayazaClient.COLLECTION_PATH, body,
-                    creds, true, "collection");
-        } catch (ApiException e) {
-            // Uncertain: the prompt may still land. Stay pending and let
-            // status polls / reconciliation settle the SAME reference —
-            // never a second collection for this order.
-            log.error("[Payaza][collection] uncertain ref='{}' — {}",
-                    pending.getReference(), e.getMessage());
-            return pendingShape(pending,
-                    "Payaza did not answer yet. This page keeps checking — do not pay again.");
-        }
-        var code = PayazaClient.str(res.body(), "response_code", "resp_code");
-        pending.setResponseCode(code);
-        pending.setProviderStatus(PayazaClient.str(res.body(), "transaction_status", "status"));
-        pending.setUpdatedAt(Instant.now());
-        pendingRepo.save(pending);
-        log.info("[Payaza][collection] ref='{}' http={} response_code={}",
-                pending.getReference(), res.status(), code);
-
-        if ("09".equals(code)) {
-            // Prompt sent, NOT paid. Poll check-status.
-            return pendingShape(pending, "Check your phone and approve the MoMo prompt.");
-        }
-        if ("00".equals(code)) {
-            // Claimed success at init — still verify server-to-server.
-            return verifyAndShape(pending, creds);
-        }
-        // 06 / 96 / anything else: failed, provider reason verbatim.
-        var reason = PayazaClient.providerMessage(res.body(), res.rawBody());
-        var message = reason != null ? reason : "Payaza could not start the payment.";
-        markFailed(pending, message);
-        log.warn("[Payaza][collection] rejected ref='{}' code={} detail='{}'",
-                pending.getReference(), code, message);
-        throw new ApiException(message,
-                res.status() >= 400 && res.status() < 600
-                        ? HttpStatus.valueOf(res.status()) : HttpStatus.BAD_REQUEST);
+        var checkoutUrl = PayazaClient.checkoutUrl(creds, amount, reference,
+                email, first, last, phone233);
+        log.info("[Payaza][init] checkout ref='{}' amount={} tenant={} source={}",
+                reference, amount, creds.tenant(), creds.source());
+        var out = pendingShape(pending,
+                "You will be redirected to Payaza checkout to complete payment.");
+        out.put("checkoutUrl", checkoutUrl);
+        return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -242,22 +179,37 @@ public class PayazaController {
             return failedShape(pending, pending.getFailureReason() != null
                     ? pending.getFailureReason()
                     : "Payment failed or was cancelled. No money left your account.");
-        var path = PayazaClient.COLLECTION_STATUS_PATH
-                + "?transaction_reference=" + URLEncoder.encode(pending.getReference(), StandardCharsets.UTF_8)
-                + "&country_code=GH";
+        boolean legacyPush = pending.getBankCode() != null && !pending.getBankCode().isBlank();
+        var path = legacyPush
+                ? PayazaClient.COLLECTION_STATUS_PATH
+                        + "?transaction_reference=" + URLEncoder.encode(pending.getReference(), StandardCharsets.UTF_8)
+                        + "&country_code=GH"
+                : PayazaClient.MERCHANT_STATUS_PATH
+                        + "?merchant_reference=" + URLEncoder.encode(pending.getReference(), StandardCharsets.UTF_8);
         PayazaClient.CallResult res;
         try {
-            res = client.call(HttpMethod.GET, path, null, creds, true, "check-status");
+            res = client.call(HttpMethod.GET, path, null, creds, legacyPush, "check-status");
         } catch (ApiException e) {
             log.warn("[Payaza][check-status] unreachable ref='{}' — {}",
                     pending.getReference(), e.getMessage());
-            return pendingShape(pending, "Payment is still pending.");
+            return pendingOrExpired(pending);
         }
         if (res.status() < 200 || res.status() >= 300) {
-            log.warn("[Payaza][check-status] HTTP {} ref='{}'", res.status(), pending.getReference());
-            return pendingShape(pending, "Payment is still pending.");
+            var detail = PayazaClient.providerMessage(res.body(), res.rawBody());
+            log.warn("[Payaza][check-status] HTTP {} ref='{}' detail='{}'",
+                    res.status(), pending.getReference(), detail);
+            if (!legacyPush && (res.status() == 401 || res.status() == 403)) {
+                // Keys rejected for this tenant — provider reason verbatim.
+                var message = detail != null ? detail
+                        : "Payaza rejected these keys for tenant " + pending.getTenant() + ".";
+                markFailed(pending, message);
+                return failedShape(pending, message);
+            }
+            // e.g. 400 "Transaction not found" = checkout not paid yet.
+            return pendingOrExpired(pending);
         }
-        return applyStatus(pending, res.body());
+        return legacyPush ? applyStatus(pending, res.body())
+                : applyCheckoutStatus(pending, res.body());
     }
 
     /** Applies a check-status body: credit / fail / stay pending. */
@@ -304,11 +256,58 @@ public class PayazaController {
         return pendingShape(pending, "Payment is still pending.");
     }
 
+    /** Applies a merchant-reference status body: credit / fail / pending / expiry. */
+    Map<String, Object> applyCheckoutStatus(PayazaPendingPayment pending, Map<String, Object> body) {
+        var txStatus = PayazaClient.str(body, "transaction_status", "status");
+        pending.setProviderStatus(txStatus);
+        pending.setUpdatedAt(Instant.now());
+        pendingRepo.save(pending);
+        log.info("[Payaza][verify] checkout ref='{}' transaction_status={}",
+                pending.getReference(), txStatus);
+        if (PayazaClient.checkoutCreditable(body, pending.getAmount())) {
+            return creditOnce(pending, body);
+        }
+        if (txStatus != null && txStatus.equalsIgnoreCase("Completed")) {
+            var validation = PayazaClient.str(body, "amount_validation");
+            var received = PayazaClient.decimal(body, "amount_received", "amount");
+            var reason = "Payaza received " + (received == null ? "a different amount"
+                    : "GH₵ " + received.toPlainString())
+                    + " for a GH₵ " + pending.getAmount().toPlainString() + " deposit"
+                    + (validation != null ? " (" + validation + ")" : "")
+                    + " — not credited. Contact support.";
+            log.error("[Payaza][credit] MISMATCH ref='{}' received={} expected={} — NOT crediting",
+                    pending.getReference(), received, pending.getAmount());
+            markFailed(pending, reason);
+            return failedShape(pending, reason);
+        }
+        if (txStatus != null && (txStatus.equalsIgnoreCase("Failed")
+                || txStatus.equalsIgnoreCase("Transaction Failed"))) {
+            var reason = PayazaClient.providerMessage(body, null);
+            var message = reason != null ? reason
+                    : "Payment failed or was cancelled. No money left your account.";
+            markFailed(pending, message);
+            return failedShape(pending, message);
+        }
+        // Initialized / unknown: checkout still in flight or abandoned.
+        return pendingOrExpired(pending);
+    }
+
+    /** Abandoned checkout: pending for 60 minutes, then plain expiry. */
+    Map<String, Object> pendingOrExpired(PayazaPendingPayment pending) {
+        if (pending.getCreatedAt() != null
+                && pending.getCreatedAt().isBefore(Instant.now().minus(RECONCILE_WINDOW))) {
+            var message = "Checkout expired — payment was not completed. No money left your account.";
+            markFailed(pending, message);
+            return failedShape(pending, message);
+        }
+        return pendingShape(pending, "Payment is still pending.");
+    }
+
     private Map<String, Object> creditOnce(PayazaPendingPayment pending, Map<String, Object> verified) {
         var metadata = new LinkedHashMap<String, Object>();
         metadata.put("provider", "payaza");
-        metadata.put("channel", "mobile_money");
-        metadata.put("network", pending.getNetwork());
+        metadata.put("channel", pending.getNetwork() == null ? "checkout" : "mobile_money");
+        if (pending.getNetwork() != null) metadata.put("network", pending.getNetwork());
         metadata.put("reference", pending.getReference());
         metadata.put("currency", "GHS");
         metadata.put("tenant", pending.getTenant());
@@ -353,7 +352,11 @@ public class PayazaController {
                                           @RequestBody(required = false) String rawBody) {
         var signature = request.getHeader("x-payaza-signature");
         var payload = client.parseQuiet(rawBody);
-        var reference = PayazaClient.str(payload, "transaction_reference", "reference");
+        // Checkout webhook: merchant_reference is our DEP_ ref;
+        // transaction_reference is Payaza's own. Push-era payloads
+        // carried our ref as transaction_reference — fall back to it.
+        var reference = PayazaClient.str(payload, "merchant_reference",
+                "transaction_reference", "reference");
         var txStatus = PayazaClient.str(payload, "transaction_status", "status");
         log.info("[Payaza][webhook] ref='{}' transaction_status={}", reference, txStatus);
         if (reference == null) return ResponseEntity.ok("ignored");
@@ -414,10 +417,10 @@ public class PayazaController {
         }
     }
 
-    /** Background reconciliation for pending collections. */
+    /** Background reconciliation for pending checkouts (also marks expiry). */
     @Scheduled(fixedDelay = 10_000, initialDelay = 25_000)
     public void reconcilePending() {
-        var cutoff = Instant.now().minus(RECONCILE_WINDOW);
+        var cutoff = Instant.now().minus(RECONCILE_LOOKBACK);
         var rows = pendingRepo.findByStatusAndCreatedAtAfterOrderByCreatedAtAsc("PENDING", cutoff);
         if (rows.isEmpty()) return;
         var now = Instant.now();
@@ -596,16 +599,6 @@ public class PayazaController {
             throw ApiException.badRequest("Enter an amount in cedis and pesewas, for example 50.50.");
         }
         return amount;
-    }
-
-    private String normalizeNetwork(String raw) {
-        var v = raw == null ? "" : raw.trim().toUpperCase();
-        return switch (v) {
-            case "MTN" -> "MTN";
-            case "TELECEL" -> "TELECEL";
-            case "AT", "AIRTELTIGO" -> "AT";
-            default -> throw ApiException.badRequest("Pick your network (MTN, Telecel or AirtelTigo).");
-        };
     }
 
     private String buildReference(UUID userId) {
