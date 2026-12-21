@@ -87,6 +87,30 @@ public class Bet {
     @Column(name = "cashout_type", length = 10)
     private String cashoutType;
 
+    // ── Quarantine (v272) ─────────────────────────────────────────────────
+    // A bet whose stake/odds/payout are absurd (corrupt row) is parked
+    // here instead of being paid or retried forever by scheduled
+    // settlement. Status is preserved, no money moves, and the reason
+    // stays on the record for the owner's later decision. Columns are
+    // added by ddl-auto=update on deploy — no manual SQL. Existing rows
+    // read back quarantined=false (column default) / null (treated as
+    // false everywhere via isQuarantined()).
+
+    @Builder.Default
+    @Column(name = "quarantined", columnDefinition = "boolean default false")
+    private Boolean quarantined = false;
+
+    @Column(name = "quarantine_reason", length = 500)
+    private String quarantineReason;
+
+    @Column(name = "quarantined_at")
+    private Instant quarantinedAt;
+
+    /** Null-safe: rows written before v272 may carry quarantined=null. */
+    public boolean isQuarantined() {
+        return Boolean.TRUE.equals(quarantined);
+    }
+
     // ── Selections ────────────────────────────────────────────────────────
 
     @OneToMany(mappedBy = "bet", cascade = CascadeType.ALL, fetch = FetchType.EAGER)

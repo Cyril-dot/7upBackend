@@ -110,6 +110,8 @@ public class ReferralService {
     @Transactional(readOnly = true)
     public ReferralResolution resolveRegistrationReferral(String code, String email) {
         if (code == null || code.isBlank()) return new ReferralResolution(null, true);
+        // v272: codes are stored uppercase — match the typed form too.
+        code = code.trim().toUpperCase();
         ReferralLink link = findValidLinkByCode(code).orElse(null);
         if (link == null) {
             // Heal superseded codes: a code that exists but is inactive was

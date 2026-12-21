@@ -280,6 +280,12 @@ public class CashoutService {
      *   - At least one match must still be live/upcoming.
      */
     private void validateCashoutEligibility(Bet bet) {
+        // v272: quarantined (corrupt stake/odds) bets never pay out
+        // through cashout either — owner review first.
+        if (bet.isQuarantined()) {
+            throw ApiException.unprocessable(
+                    "Cashout unavailable — this bet is under review");
+        }
         if (bet.getStatus() != BetStatus.PENDING) {
             log.warn("cashout rejected — bet {} status is {}", bet.getId(), bet.getStatus());
             throw ApiException.unprocessable(
@@ -320,6 +326,9 @@ public class CashoutService {
     }
 
     private void validateMinimumPayout(BigDecimal payout) {
+        // v272: same sane bound as every wallet credit — named error
+        // before any bet/wallet mutation, never a Postgres overflow.
+        com.speedbet.api.common.MoneyGuard.requireSaneAmount(payout, "cashout payout");
         if (payout.compareTo(MIN_CASHOUT_AMOUNT) < 0)
             throw ApiException.unprocessable(
                     "Cashout value is below the minimum of GHS " + MIN_CASHOUT_AMOUNT);
