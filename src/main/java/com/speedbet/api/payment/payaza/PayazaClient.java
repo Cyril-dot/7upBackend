@@ -34,8 +34,8 @@ import java.util.concurrent.TimeoutException;
  * Payaza HTTP client (v276) — implemented from the Payaza guide
  * exactly: base https://api.payaza.africa/live (fixed /live segment;
  * test vs live is the key + X-TenantID), Authorization:
- * Payaza &lt;base64(public key)&gt; (not Bearer). MoMo collections also
- * send X-ProductID: app; transfers do not. Webhook signature is
+ * Payaza &lt;base64(public key)&gt; (not Bearer). MoMo collections
+ * send X-ProductID: app. Webhook signature is
  * HMAC-SHA512(raw body, secret key), Base64, header
  * x-payaza-signature, verified constant-time.
  */
@@ -47,10 +47,7 @@ public class PayazaClient {
     public static final String BASE_URL = "https://api.payaza.africa/live";
     public static final String COLLECTION_PATH = "/subsidiary/collections/v1/process-collection";
     public static final String COLLECTION_STATUS_PATH = "/subsidiary/collections/v1/check-status";
-    public static final String NAME_ENQUIRY_PATH = "/payaza-account/api/v1/mainaccounts/merchant/provider/enquiry";
     public static final String ACCOUNTS_PATH = "/payaza-account/api/v1/mainaccounts/merchant/enquiry/main";
-    public static final String PAYOUT_PATH = "/payout-receptor/payout";
-    public static final String PAYOUT_STATUS_PATH = "/payaza-account/api/v1/mainaccounts/merchant/transaction/";
 
     private static final Duration TIMEOUT = Duration.ofSeconds(40);
     private static final int CONNECT_TIMEOUT_MS = 10_000;

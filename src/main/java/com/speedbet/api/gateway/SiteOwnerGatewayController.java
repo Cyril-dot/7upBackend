@@ -212,9 +212,10 @@ public class SiteOwnerGatewayController {
 
     /**
      * Site-owner write of the PLATFORM Payaza bundle (v276): public
-     * key, secret key, transaction PIN, tenant and Ghana network
-     * codes. Blank secret fields keep the saved value; clear=true
-     * removes the row. PIN is encrypted and never returned.
+     * key, secret key and tenant. Blank secret fields keep the saved
+     * value; clear=true removes the row. Ghana network codes are
+     * hardcoded (v277) — any pin/code fields sent by an older
+     * frontend are ignored.
      */
     @PutMapping("/platform-keys/payaza")
     public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformPayazaKey(
@@ -225,9 +226,7 @@ public class SiteOwnerGatewayController {
                 req.get(k) == null ? null : req.get(k).toString();
         return ResponseEntity.ok(ApiResponse.ok(
                 gatewayService.setPlatformPayazaKey(owner, str.apply("publicKey"),
-                        str.apply("secretKey"), str.apply("pin"), str.apply("tenant"),
-                        str.apply("mtnCode"), str.apply("telecelCode"), str.apply("atCode"),
-                        clear),
+                        str.apply("secretKey"), str.apply("tenant"), clear),
                 clear ? "Platform Payaza credentials removed."
                         : "Platform Payaza credentials saved."));
     }
