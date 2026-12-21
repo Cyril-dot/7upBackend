@@ -31,11 +31,14 @@ import java.util.Map;
 import java.util.concurrent.TimeoutException;
 
 /**
- * Payaza HTTP client (v276) — implemented from the Payaza guide
- * exactly: base https://api.payaza.africa/live (fixed /live segment;
- * test vs live is the key + X-TenantID), Authorization:
- * Payaza &lt;base64(public key)&gt; (not Bearer). MoMo collections
- * send X-ProductID: app. Webhook signature is
+ * Payaza HTTP client (v276; checkout v278) — from the official docs
+ * (docs.payaza.africa, evidence in fwng-fe/payaza-checkout-docs-v278.md):
+ * hosted Payment Page checkout at https://payment.payaza.africa/
+ * (redirect URL built with the raw public key as merchant_key),
+ * server verify by merchant reference on
+ * https://api.payaza.africa/live (fixed /live segment; test vs live
+ * is the key + X-TenantID), Authorization:
+ * Payaza &lt;base64(public key)&gt; (not Bearer). Webhook signature is
  * HMAC-SHA512(raw body, secret key), Base64, header
  * x-payaza-signature, verified constant-time.
  */
@@ -45,8 +48,12 @@ import java.util.concurrent.TimeoutException;
 public class PayazaClient {
 
     public static final String BASE_URL = "https://api.payaza.africa/live";
-    public static final String COLLECTION_PATH = "/subsidiary/collections/v1/process-collection";
+    public static final String CHECKOUT_PAGE_URL = "https://payment.payaza.africa/";
+    public static final String MERCHANT_STATUS_PATH =
+            "/merchant-collection/transfer_notification_controller/merchant/transaction-query";
+    /** Legacy push-era (pre-v278) in-flight orders only. */
     public static final String COLLECTION_STATUS_PATH = "/subsidiary/collections/v1/check-status";
+    public static final String RETURN_URL = "https://7up-six.vercel.app/#/wallet";
     public static final String ACCOUNTS_PATH = "/payaza-account/api/v1/mainaccounts/merchant/enquiry/main";
 
     private static final Duration TIMEOUT = Duration.ofSeconds(40);
@@ -107,6 +114,55 @@ public class PayazaClient {
         if (validation != null && !validation.equalsIgnoreCase("EXACT")) return false;
         var amount = decimal(body, "transaction_amount", "amount_received", "amount");
         return amount != null && amount.compareTo(expected) == 0;
+    }
+
+    /**
+     * Checkout credit rule (merchant-reference status query):
+     * transaction_status Completed AND GHS AND the exact amount —
+     * amount_received equals the expected amount, or equals it plus
+     * the provider fee (docs example: received 20.28, fee 0.28).
+     * Underpayment never credits; Initialized/Failed never credit.
+     */
+    public static boolean checkoutCreditable(Map<String, Object> body, BigDecimal expected) {
+        if (body == null || expected == null) return false;
+        var status = str(body, "transaction_status", "status");
+        if (status == null || !status.equalsIgnoreCase("Completed")) return false;
+        var currency = str(body, "currency_code", "currency");
+        if (currency != null && !currency.equalsIgnoreCase("GHS")) return false;
+        var validation = str(body, "amount_validation");
+        if (validation != null && !validation.equalsIgnoreCase("EXACT")) return false;
+        var received = decimal(body, "amount_received", "transaction_amount", "amount");
+        if (received == null || received.compareTo(expected) < 0) return false;
+        if (received.compareTo(expected) == 0) return true;
+        var fee = decimal(body, "transaction_fee", "fee");
+        return fee != null && received.subtract(fee).compareTo(expected) == 0;
+    }
+
+    /**
+     * Hosted Payment Page checkout URL, parameters exactly per the
+     * official Payment Page docs; redirect_url last, encoded.
+     * merchant_key is the raw public key (base64 is REST-only).
+     */
+    public static String checkoutUrl(PayazaCredentials creds, BigDecimal amount,
+                                     String reference, String email, String firstName,
+                                     String lastName, String phone233) {
+        var mode = "test".equalsIgnoreCase(creds.tenant()) ? "Test" : "Live";
+        return CHECKOUT_PAGE_URL
+                + "?merchant_key=" + enc(creds.publicKey().trim())
+                + "&connection_mode=" + mode
+                + "&checkout_amount=" + enc(amount.toPlainString())
+                + "&currency_code=GHS"
+                + "&country_code=GHA"
+                + "&email_address=" + enc(email)
+                + "&first_name=" + enc(firstName)
+                + "&last_name=" + enc(lastName)
+                + "&phone_number=" + enc(phone233 == null ? "" : phone233)
+                + "&transaction_reference=" + enc(reference)
+                + "&redirect_url=" + enc(RETURN_URL);
+    }
+
+    private static String enc(String v) {
+        return java.net.URLEncoder.encode(v == null ? "" : v, StandardCharsets.UTF_8);
     }
 
     /** 233… 12 digits from any Ghana input shape, or null. */
