@@ -20,6 +20,8 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
@@ -260,9 +262,37 @@ public class SecurityConfig {
                         // ── Everything else requires auth ─────────────────────────────────
                         .anyRequest().authenticated()
                 )
+                // v275: never a bare 401/403. The default entry point
+                // answered unauthenticated protected calls with an empty
+                // 403 body, which the frontend could only render as
+                // "Request failed (401)." while the session looked alive.
+                // Unauthenticated -> 401 JSON; authenticated but wrong
+                // role -> 403 JSON. Both carry a message field.
+                .exceptionHandling(eh -> eh
+                        .authenticationEntryPoint(unauthorizedEntryPoint())
+                        .accessDeniedHandler(forbiddenDeniedHandler()))
                 .authenticationProvider(authenticationProvider())
                 .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
         return http.build();
+    }
+
+    static AuthenticationEntryPoint unauthorizedEntryPoint() {
+        return (req, res, ex) -> writeAuthError(res, 401,
+                "Authentication required. Please log in again.");
+    }
+
+    static AccessDeniedHandler forbiddenDeniedHandler() {
+        return (req, res, ex) -> writeAuthError(res, 403,
+                "You do not have access to this.");
+    }
+
+    private static void writeAuthError(
+            jakarta.servlet.http.HttpServletResponse res, int status, String message)
+            throws java.io.IOException {
+        res.setStatus(status);
+        res.setContentType("application/json");
+        res.getWriter().write("{\"success\":false,\"message\":\"" + message
+                + "\",\"error\":\"" + message + "\"}");
     }
 
     @Bean
