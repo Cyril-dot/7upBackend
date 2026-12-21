@@ -108,11 +108,11 @@ public class SettlementEngine {
     // ── Outcome + tally ───────────────────────────────────────────────────
 
     /** What happened to a single slip during one pass. */
-    public enum Outcome { WON, LOST, VOID, DEFERRED, SKIPPED }
+    public enum Outcome { WON, LOST, VOID, DEFERRED, SKIPPED, QUARANTINED }
 
     /** Running counts, printed at the end of every scheduled pass. */
     public static final class Tally {
-        public int won, lost, voided, deferred, skipped, failed;
+        public int won, lost, voided, deferred, skipped, failed, quarantined;
 
         void record(Outcome o) {
             switch (o) {
@@ -121,6 +121,7 @@ public class SettlementEngine {
                 case VOID     -> voided++;
                 case DEFERRED -> deferred++;
                 case SKIPPED  -> skipped++;
+                case QUARANTINED -> quarantined++;
             }
         }
 
@@ -131,6 +132,7 @@ public class SettlementEngine {
             deferred += other.deferred;
             skipped  += other.skipped;
             failed   += other.failed;
+            quarantined += other.quarantined;
         }
 
         /** Slips that reached a final state (money moved) in this pass. */
@@ -138,8 +140,8 @@ public class SettlementEngine {
 
         @Override
         public String toString() {
-            return String.format("WON=%d LOST=%d VOID=%d DEFERRED=%d SKIPPED=%d FAILED=%d",
-                    won, lost, voided, deferred, skipped, failed);
+            return String.format("WON=%d LOST=%d VOID=%d DEFERRED=%d SKIPPED=%d FAILED=%d QUARANTINED=%d",
+                    won, lost, voided, deferred, skipped, failed, quarantined);
         }
     }
 
@@ -223,6 +225,15 @@ public class SettlementEngine {
      */
     @Scheduled(fixedDelay = 120_000)
     public void runOrphanedBetRecovery() {
+        // v272: park absurd/corrupt bets first (one-time per bet, flag
+        // excludes them from every later pass) so they stop failing
+        // this loop every run. No manual SQL — see BetService.
+        try {
+            int parked = betService.quarantineAbsurdBets(MAX_BETS_PER_RECOVERY_PASS);
+            if (parked > 0) log.error("Orphan recovery: {} absurd bet(s) quarantined", parked);
+        } catch (Exception e) {
+            log.error("Orphan recovery: quarantine sweep failed — {}", e.getMessage(), e);
+        }
         List<Bet> pending = betService.getPendingBetsOldestFirst(MAX_BETS_PER_RECOVERY_PASS);
         if (pending == null || pending.isEmpty()) {
             log.info("Orphan recovery COMPLETE — no pending bets");
@@ -545,6 +556,8 @@ public class SettlementEngine {
      */
     private Outcome settleOneBet(Bet bet, Match triggerMatch, Map<UUID, Match> matchCache) {
 
+        if (bet.isQuarantined()) return Outcome.QUARANTINED;
+
         if (bet.getSelections() == null || bet.getSelections().isEmpty()) {
             log.error("settleOneBet: bet {} has no selections — cannot settle, leaving PENDING", bet.getId());
             return Outcome.SKIPPED;
@@ -611,7 +624,10 @@ public class SettlementEngine {
 
         log.info("settleOneBet: bet {} → {} payout={} ({})",
                 bet.getId(), pricing.status(), pricing.payout(), pricing.detail());
-        betService.settleBet(bet, pricing.status(), pricing.payout());
+        // v272: absurd payout quarantines inside settleBet (no insert,
+        // no retry loop) instead of overflowing the wallet credit.
+        if (betService.settleBet(bet, pricing.status(), pricing.payout()))
+            return Outcome.QUARANTINED;
 
         return switch (pricing.status()) {
             case WON  -> Outcome.WON;

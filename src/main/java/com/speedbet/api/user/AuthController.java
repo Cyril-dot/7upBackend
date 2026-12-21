@@ -54,16 +54,21 @@ public class AuthController {
     public ResponseEntity<ApiResponse<AuthDtos.AuthResponse>> register(
             @Valid @RequestBody AuthDtos.RegisterRequest req,
             HttpServletResponse res) {
-        log.info("register: request received for email='{}'", req.email());
+        // v272: one canonical email/ref form everywhere — a mixed-case
+        // email used to pass the duplicate check, store lowercase, then
+        // fail login lookup; a lowercase referral code never matched.
+        String email = req.email() == null ? "" : req.email().trim().toLowerCase();
+        String ref = req.ref() == null ? "" : req.ref().trim().toUpperCase();
+        log.info("register: request received for email='{}'", email);
 
         // Referral code is compulsory (owner order, Nov 2026): registration
         // is rejected outright when the code is missing or does not resolve
         // to a real, valid referral link (unrecognised, expired,
         // deactivated, or the user's own link).
-        if (req.ref() == null || req.ref().isBlank()) {
+        if (ref.isBlank()) {
             throw ApiException.badRequest("Referral code is required to create an account.");
         }
-        var resolution = referralService.resolveRegistrationReferral(req.ref(), req.email());
+        var resolution = referralService.resolveRegistrationReferral(ref, email);
         if (!resolution.refValid()) {
             throw ApiException.badRequest("Invalid referral code. Please use a valid referral code.");
         }
@@ -71,14 +76,17 @@ public class AuthController {
         UUID refLinkId = resolution.linkId();
 
         var user = userService.register(
-                req.email(), req.password(), req.firstName(),
-                req.lastName(), req.phone(), req.country(), refLinkId
+                email, req.password(),
+                req.firstName() == null ? null : req.firstName().trim(),
+                req.lastName() == null ? null : req.lastName().trim(),
+                req.phone() == null ? null : req.phone().trim(),
+                req.country(), refLinkId
         );
 
         if (refLinkId != null) referralService.attributeUser(refLinkId, user.getId());
 
         log.info("register: success for email='{}' refSupplied={} refValid={}",
-                req.email(), refSupplied, resolution.refValid());
+                email, refSupplied, resolution.refValid());
         return ResponseEntity.ok(ApiResponse.ok(
                 buildAuthResponse(user, res, refSupplied ? resolution.refValid() : null)));
     }
@@ -87,7 +95,8 @@ public class AuthController {
     public ResponseEntity<ApiResponse<AuthDtos.AuthResponse>> login(
             @Valid @RequestBody AuthDtos.LoginRequest req,
             HttpServletResponse res) {
-        log.info("login: attempt for email='{}'", req.email());
+        String email = req.email() == null ? "" : req.email().trim().toLowerCase();
+        log.info("login: attempt for email='{}'", email);
 
         // v232: diagnose the failure reason server-side only. getByEmail
         // throws ApiException(404) when no account exists for the email.
@@ -95,25 +104,25 @@ public class AuthController {
         // response never reveals whether the email is registered.
         User user;
         try {
-            user = userService.getByEmail(req.email());
+            user = userService.getByEmail(email);
         } catch (ApiException ex) {
             if (ex.getStatus() != HttpStatus.NOT_FOUND) throw ex;
-            log.warn("login: failed — no account for email='{}'", req.email());
+            log.warn("login: failed — no account for email='{}'", email);
             throw new ApiException(INVALID_LOGIN_MESSAGE, HttpStatus.UNAUTHORIZED);
         }
         if (!userService.checkPassword(user, req.password())) {
-            log.warn("login: failed — wrong password for email='{}'", req.email());
+            log.warn("login: failed — wrong password for email='{}'", email);
             throw new ApiException(INVALID_LOGIN_MESSAGE, HttpStatus.UNAUTHORIZED);
         }
 
-        authManager.authenticate(new UsernamePasswordAuthenticationToken(req.email(), req.password()));
+        authManager.authenticate(new UsernamePasswordAuthenticationToken(email, req.password()));
 
         // ✅ Add this check
         if (user.getStatus() == UserStatus.DISABLED) {
             throw ApiException.badRequest("Your account has been deactivated. Please contact support.");
         }
 
-        log.info("login: success for email='{}'", req.email());
+        log.info("login: success for email='{}'", email);
         return ResponseEntity.ok(ApiResponse.ok(buildAuthResponse(user, res)));
     }
 

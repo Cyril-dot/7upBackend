@@ -63,7 +63,12 @@ import java.util.regex.Pattern;
  * differ (no /yebeck account check, no /momo step — creating the intent
  * IS the prompt).
  *
- * Flow (direct MoMo push — no hosted checkout, no browser widget):
+ * Flow (v272: checkout-based — the create response's checkout_url is
+ * passed to the frontend, which redirects the browser to DuoSend's
+ * hosted checkout; the old direct-prompt wait screen blocked that
+ * redirect, so no prompt ever arrived. No checkout_url in the
+ * response keeps the direct-prompt wait+poll. Credit still happens
+ * only on verified success via status poll/webhook, once-only):
  *  1. POST /api/wallet/deposit/duosend/init {amount, phone, network?}
  *     -> POST /v1/payment_intents creates the intent (amount in
  *        PESEWAS, Idempotency-Key = our DEP_ reference). 201:
@@ -400,7 +405,21 @@ public class DuoSendController {
         // v271: pass the provider's next_action through — a submit_otp
         // intent shows the OTP box at once instead of waiting for the
         // first status poll to discover it.
-        out.put("status", requiresOtp(created) ? "requires_otp" : "PENDING");
+        // v272: DuoSend is checkout-based — the create response carries
+        // checkout_url (see class doc) and the customer must be
+        // redirected there to pay. It was dropped here, so the frontend
+        // sat on "Check your phone" forever and no prompt arrived.
+        // Pass it through (exact URL, never rewritten); the frontend
+        // redirects and resume-polls on return. No URL = direct prompt,
+        // existing wait+poll unchanged.
+        var checkoutUrl = extractCheckoutUrl(created);
+        out.put("status", checkoutUrl != null ? "checkout_required"
+                : requiresOtp(created) ? "requires_otp" : "PENDING");
+        if (checkoutUrl != null) {
+            out.put("checkoutUrl", checkoutUrl);
+            out.put("checkout_url", checkoutUrl);
+            log.info("[DuoSend][init] checkout redirect — ref='{}' intentId='{}'", reference, intentId);
+        }
         if (created.get("next_action") != null) out.put("next_action", created.get("next_action"));
         out.put("amount", amount);
         out.put("fee", fee);
@@ -554,6 +573,13 @@ public class DuoSendController {
                                 : "Payment is still pending.");
         var amt = extractIntentAmountGhs(retrieved);
         if (amt != null) out.put("amount", amt);
+        // v272: surface the checkout URL on poll too, so a returning
+        // customer who has not finished checkout can reopen it.
+        var pollCheckoutUrl = extractCheckoutUrl(retrieved);
+        if (pollCheckoutUrl != null && !"success".equals(status) && !"failed".equals(status)) {
+            out.put("checkoutUrl", pollCheckoutUrl);
+            out.put("checkout_url", pollCheckoutUrl);
+        }
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
@@ -920,6 +946,31 @@ public class DuoSendController {
     }
 
     // ─── Wallet crediting ─────────────────────────────────────────────────────
+
+    /**
+     * v272: hosted-checkout URL from a create/retrieve response.
+     * Evidenced shape is top-level checkout_url (class doc); the
+     * camelCase and next_action-nested variants are handled
+     * defensively. Only http(s) URLs pass — anything else is ignored
+     * and the direct-prompt flow runs instead.
+     */
+    static String extractCheckoutUrl(Map<String, Object> response) {
+        if (response == null) return null;
+        Object direct = response.get("checkout_url");
+        if (direct == null) direct = response.get("checkoutUrl");
+        if (direct == null && response.get("data") instanceof Map<?, ?> dm) {
+            direct = dm.get("checkout_url");
+            if (direct == null) direct = dm.get("checkoutUrl");
+        }
+        if (direct == null && response.get("next_action") instanceof Map<?, ?> na) {
+            direct = na.get("checkout_url");
+            if (direct == null) direct = na.get("redirect_url");
+            if (direct == null) direct = na.get("url");
+        }
+        if (direct == null) return null;
+        String url = String.valueOf(direct).trim();
+        return (url.startsWith("https://") || url.startsWith("http://")) ? url : null;
+    }
 
     /**
      * Normalises a DuoSend retrieve response to our own status shape.

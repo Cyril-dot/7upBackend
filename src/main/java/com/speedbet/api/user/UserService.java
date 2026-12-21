@@ -50,8 +50,10 @@ public class UserService implements UserDetailsService {
 
     @Override
     public UserDetails loadUserByUsername(String email) throws UsernameNotFoundException {
-        log.debug("loadUserByUsername: looking up '{}'", email);
-        return userRepo.findByEmail(email)
+        // v272: accounts are stored lowercase — look up the same form.
+        String norm = email == null ? "" : email.trim().toLowerCase();
+        log.debug("loadUserByUsername: looking up '{}'", norm);
+        return userRepo.findByEmail(norm)
                 .orElseThrow(() -> new UsernameNotFoundException("User not found: " + email));
     }
 
@@ -60,17 +62,21 @@ public class UserService implements UserDetailsService {
     @Transactional
     public User register(String email, String password, String firstName, String lastName,
                          String phone, String country, UUID referredViaLinkId) {
-        log.info("register: attempt for email='{}'", email);
+        // v272: duplicate check on the stored (lowercase) form, with a
+        // message that tells the user what to do next.
+        String normEmail = email == null ? "" : email.trim().toLowerCase();
+        log.info("register: attempt for email='{}'", normEmail);
 
-        if (userRepo.existsByEmail(email)) {
-            log.warn("register: email '{}' already registered", email);
-            throw ApiException.conflict("Email already registered");
+        if (userRepo.existsByEmail(normEmail)) {
+            log.warn("register: email '{}' already registered", normEmail);
+            throw ApiException.conflict(
+                    "This email is already registered. Please log in instead.");
         }
 
         var now = LocalDateTime.now();
 
         var user = User.builder()
-                .email(email.toLowerCase().trim())
+                .email(normEmail)
                 .passwordHash(passwordEncoder.encode(password))
                 .firstName(firstName)
                 .lastName(lastName)
@@ -469,8 +475,9 @@ public class UserService implements UserDetailsService {
     }
 
     public User getByEmail(String email) {
-        log.debug("getByEmail: email='{}'", email);
-        return userRepo.findByEmail(email)
+        String norm = email == null ? "" : email.trim().toLowerCase();
+        log.debug("getByEmail: email='{}'", norm);
+        return userRepo.findByEmail(norm)
                 .orElseThrow(() -> ApiException.notFound("User not found"));
     }
 

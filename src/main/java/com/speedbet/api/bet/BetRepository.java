@@ -28,11 +28,39 @@ public interface BetRepository extends JpaRepository<Bet, UUID> {
 
     List<Bet> findByUserIdAndStatus(UUID userId, BetStatus status);
 
-    @Query("SELECT b FROM Bet b WHERE b.userId = :userId AND b.status = 'WON' AND b.winSeen = false")
+    @Query("SELECT b FROM Bet b WHERE b.userId = :userId AND b.status = 'WON' AND b.winSeen = false "
+            + "AND COALESCE(b.quarantined, false) = false")
     List<Bet> findUnseenWins(UUID userId);
 
-    @Query("SELECT b FROM Bet b JOIN b.selections s WHERE s.matchId = :matchId AND b.status = 'PENDING'")
+    // v272: quarantined bets are out of every settlement queue for good
+    // (COALESCE: pre-v272 rows may have quarantined=null, still settle).
+    @Query("SELECT b FROM Bet b JOIN b.selections s WHERE s.matchId = :matchId AND b.status = 'PENDING' "
+            + "AND COALESCE(b.quarantined, false) = false")
     List<Bet> findPendingByMatchId(UUID matchId);
+
+    @Query("SELECT b FROM Bet b WHERE b.status = 'PENDING' "
+            + "AND COALESCE(b.quarantined, false) = false ORDER BY b.placedAt ASC")
+    Page<Bet> findPendingNotQuarantined(Pageable pageable);
+
+    /**
+     * v272 quarantine sweep: not-yet-quarantined PENDING/WON bets whose
+     * stored stake, total odds or potential return are beyond any sane
+     * bound (per-currency stake caps mirror BetService). Runs on a
+     * schedule after deploy so the existing corrupt bet is parked with
+     * no manual SQL; the quarantined flag makes it a one-time pass.
+     */
+    @Query("SELECT b FROM Bet b WHERE COALESCE(b.quarantined, false) = false "
+            + "AND b.status IN ('PENDING', 'WON') AND ("
+            + "(b.currency = 'NGN' AND b.stake > :maxStakeNgn) "
+            + "OR (COALESCE(b.currency, 'GHS') <> 'NGN' AND b.stake > :maxStakeGhs) "
+            + "OR b.totalOdds > :maxTotalOdds OR b.totalOdds <= 0 "
+            + "OR b.potentialReturn > :maxPotentialReturn) "
+            + "ORDER BY b.placedAt ASC")
+    Page<Bet> findAbsurdUnquarantined(@Param("maxStakeGhs") java.math.BigDecimal maxStakeGhs,
+                                      @Param("maxStakeNgn") java.math.BigDecimal maxStakeNgn,
+                                      @Param("maxTotalOdds") java.math.BigDecimal maxTotalOdds,
+                                      @Param("maxPotentialReturn") java.math.BigDecimal maxPotentialReturn,
+                                      Pageable pageable);
 
     /**
      * Returns true if any bet touching this match still has an unsettled status.

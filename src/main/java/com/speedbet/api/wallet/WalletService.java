@@ -1,6 +1,7 @@
 package com.speedbet.api.wallet;
 
 import com.speedbet.api.common.ApiException;
+import com.speedbet.api.common.MoneyGuard;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
@@ -59,6 +60,8 @@ public class WalletService {
     @Transactional(isolation = Isolation.SERIALIZABLE)
     public Transaction debit(UUID userId, BigDecimal amount, TxKind kind,
                              String providerRef, Map<String, Object> metadata) {
+        // v272: bound-check before any insert (see MoneyGuard).
+        MoneyGuard.requireSaneAmount(amount, "debit amount");
         var wallet = em.find(Wallet.class,
                 walletRepo.findByUserId(userId).orElseThrow().getId(),
                 LockModeType.PESSIMISTIC_WRITE);
@@ -66,7 +69,11 @@ public class WalletService {
         if (wallet.getBalance().compareTo(amount) < 0)
             throw ApiException.unprocessable("Insufficient balance");
 
-        wallet.setBalance(wallet.getBalance().subtract(amount, MathContext.DECIMAL64));
+        // v272: exact arithmetic (DECIMAL64 silently rounded past 16
+        // significant digits) + balance_after must fit numeric(19,4).
+        var newBalance = wallet.getBalance().subtract(amount);
+        MoneyGuard.requireBalanceFits(newBalance, "debit");
+        wallet.setBalance(newBalance);
 
         return txRepo.save(Transaction.builder()
                 .walletId(wallet.getId())
@@ -102,6 +109,10 @@ public class WalletService {
     @Transactional(isolation = Isolation.SERIALIZABLE)
     public Transaction credit(UUID userId, BigDecimal amount, TxKind kind,
                               String providerRef, Map<String, Object> metadata) {
+        // v272: bound-check before any insert (see MoneyGuard) — an
+        // absurd credit fails here with AMOUNT_OVERFLOW, never as a
+        // raw Postgres numeric overflow inside a scheduled loop.
+        MoneyGuard.requireSaneAmount(amount, "credit amount");
         // Lock the wallet row FIRST (same pattern as debit): concurrent credits
         // for this wallet serialise here, so the provider-ref check below can
         // no longer be raced. Before this, two duplicate webhook deliveries a
@@ -117,7 +128,9 @@ public class WalletService {
         if (providerRef != null && txRepo.existsByProviderRef(providerRef))
             throw ApiException.conflict("Transaction already processed: " + providerRef);
 
-        wallet.setBalance(wallet.getBalance().add(amount, MathContext.DECIMAL64));
+        var newBalance = wallet.getBalance().add(amount);
+        MoneyGuard.requireBalanceFits(newBalance, "credit");
+        wallet.setBalance(newBalance);
         walletRepo.save(wallet);
 
         return txRepo.save(Transaction.builder()
@@ -146,6 +159,7 @@ public class WalletService {
     @Transactional
     public Transaction recordExternalDebit(UUID userId, BigDecimal amount, TxKind kind,
                                            String providerRef, Map<String, Object> metadata) {
+        MoneyGuard.requireSaneAmount(amount, "external debit amount");
         // Idempotency — same guard pattern as credit()
         if (providerRef != null && txRepo.existsByProviderRef(providerRef)) {
             return txRepo.findByProviderRef(providerRef)
