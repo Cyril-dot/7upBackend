@@ -207,10 +207,10 @@ public class SuperAdminGatewayController {
 
     /**
      * Direct set of the branch's OWN Payaza bundle (v276): public key,
-     * secret key, transaction PIN, tenant test|live and the Ghana
-     * network bank codes pasted from Payaza's sheet. Blank secret
-     * fields keep the saved value; clear=true wipes back to platform.
-     * PIN is encrypted and never returned.
+     * secret key and tenant test|live. Blank secret fields keep the
+     * saved value; clear=true wipes back to platform. Ghana network
+     * codes are hardcoded (v277) — any pin/code fields sent by an
+     * older frontend are ignored.
      */
     @PutMapping("/payaza-keys")
     public ResponseEntity<ApiResponse<Map<String, Object>>> setPayazaKeys(
@@ -221,8 +221,7 @@ public class SuperAdminGatewayController {
         java.util.function.Function<String, String> str = k ->
                 req.get(k) == null ? null : req.get(k).toString();
         var saved = gatewayService.setPayazaKeys(actor, str.apply("publicKey"),
-                str.apply("secretKey"), str.apply("pin"), str.apply("tenant"),
-                str.apply("mtnCode"), str.apply("telecelCode"), str.apply("atCode"), clear);
+                str.apply("secretKey"), str.apply("tenant"), clear);
         return ResponseEntity.ok(ApiResponse.ok(saved,
                 clear ? "Your own Payaza credentials were removed. Ghana deposits on your branch now use the platform credentials."
                         : "Your own Payaza credentials were saved."));

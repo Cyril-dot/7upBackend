@@ -412,7 +412,7 @@ public class GatewayService {
                             || (present(envVeloraSecretKey) && present(envVeloraDomain));
                 case "PAYAZA": {
                     var pc = payazaCredentialsFor(user);
-                    return pc.usable() && pc.allCodesPresent();
+                    return pc.usable();
                 }
                 case "MEGAPAY":
                     return (saId.isPresent()
@@ -432,13 +432,12 @@ public class GatewayService {
         }
     }
 
-    /** Plain not-live reason for the deposit page (Payaza codes vs keys). */
+    /** Plain not-live reason for the deposit page (Payaza keys). */
     public String ghGatewayNotLiveReason(User user, String gh) {
         try {
             if (!"PAYAZA".equals(gh)) return null;
             var pc = payazaCredentialsFor(user);
             if (!pc.usable()) return "No Payaza keys are saved for this branch. Ask your super admin to save them in Gateways.";
-            if (!pc.allCodesPresent()) return "Payaza network codes are not saved yet. Ask your super admin to paste them in Gateways.";
             return null;
         } catch (Exception e) {
             return null;
@@ -1770,35 +1769,33 @@ public class GatewayService {
         return out;
     }
 
-    // ─── Payaza credentials (v276) ─────────────────────────────────────
+    // ─── Payaza credentials (v276, codes hardcoded v277) ───────────────
     // Branch bundle (SA-set) else platform bundle (owner-set). No env
     // fallback: the guide's keys are panel-set, and inventing env names
     // would add an undocumented path. Public+secret are both-or-neither
-    // for a bundle to count; PIN/codes/tenant/payout-toggle fall back
-    // per-field branch -> platform so an SA can keep platform keys and
-    // still paste their own network codes.
-    // Values are encrypted at rest; status is masked only and the PIN
-    // is never rendered back (set/unset only, no reveal endpoint).
+    // for a bundle to count; tenant falls back branch -> platform.
+    // Ghana network codes are hardcoded from Payaza's bank-code sheet
+    // (GHS Mobile Money / GHS Mobile Money Collections tabs, read
+    // 21 Dec 2026): MTN MOBILE MONEY = MTN, VODAFONE CASH = VOD
+    // (Telecel), AIRTELTIGO MONEY = AIR. No panel input; any codes
+    // saved under v276 are ignored. Values are encrypted at rest;
+    // status is masked only.
 
-    public record PayazaCredentials(String publicKey, String secretKey, String pin,
-            String tenant, String mtnCode, String telecelCode, String atCode,
-            String source) {
+    public record PayazaCredentials(String publicKey, String secretKey,
+            String tenant, String source) {
         public boolean usable() {
             return publicKey != null && !publicKey.isBlank()
                     && secretKey != null && !secretKey.isBlank();
         }
+        /** Hardcoded Ghana customer_bank_code per network (v277). */
         public String codeFor(String network) {
             String n = network == null ? "" : network.trim().toUpperCase();
-            String code = switch (n) {
-                case "MTN" -> mtnCode;
-                case "TELECEL" -> telecelCode;
-                case "AT", "AIRTELTIGO" -> atCode;
+            return switch (n) {
+                case "MTN" -> "MTN";
+                case "TELECEL", "VODAFONE" -> "VOD";
+                case "AT", "AIRTELTIGO" -> "AIR";
                 default -> null;
             };
-            return code == null || code.isBlank() ? null : code.trim();
-        }
-        public boolean allCodesPresent() {
-            return codeFor("MTN") != null && codeFor("TELECEL") != null && codeFor("AT") != null;
         }
     }
 
@@ -1835,23 +1832,7 @@ public class GatewayService {
         return v;
     }
 
-    private static String requirePayazaPin(String raw) {
-        if (raw == null || raw.isBlank()) return null;
-        var v = raw.trim();
-        if (!v.matches("\\d{4,12}")) {
-            throw ApiException.badRequest("Payaza transaction PIN must be digits only.");
-        }
-        return v;
-    }
-
-    private static String cleanCode(String raw) {
-        if (raw == null) return null;
-        var v = raw.trim();
-        if (v.length() > 30) throw ApiException.badRequest("Network code is too long.");
-        return v;
-    }
-
-    /** Masked branch Payaza status — PIN set/unset only, never a value. */
+    /** Masked branch Payaza status — set/unset + last4 only. */
     public Map<String, Object> payazaKeyStatus(UUID saId) {
         var s = settingRepo.findBySuperAdminId(saId).orElse(null);
         boolean pub = s != null && present(s.getGhPayazaPublicKey());
@@ -1861,15 +1842,11 @@ public class GatewayService {
         out.put("publicKeyLast4", pub ? s.getGhPayazaPublicKeyLast4() : null);
         out.put("secretKeySet", sec);
         out.put("secretKeyLast4", sec ? s.getGhPayazaSecretKeyLast4() : null);
-        out.put("pinSet", s != null && present(s.getGhPayazaPin()));
         out.put("tenant", s != null && present(s.getGhPayazaTenant()) ? s.getGhPayazaTenant() : "live");
-        out.put("mtnCode", s == null ? null : s.getGhPayazaMtnCode());
-        out.put("telecelCode", s == null ? null : s.getGhPayazaTelecelCode());
-        out.put("atCode", s == null ? null : s.getGhPayazaAtCode());
         return out;
     }
 
-    /** Masked platform Payaza status — PIN set/unset only. */
+    /** Masked platform Payaza status — set/unset + last4 only. */
     public Map<String, Object> platformPayazaKeyStatus() {
         var row = platformKeyRepo.findById("PAYAZA").orElse(null);
         boolean pub = row != null && present(row.getPayazaPublicKey());
@@ -1879,26 +1856,20 @@ public class GatewayService {
         out.put("publicKeyLast4", pub ? row.getPayazaPublicKeyLast4() : null);
         out.put("secretKeySet", sec);
         out.put("secretKeyLast4", sec ? row.getSecretKeyLast4() : null);
-        out.put("pinSet", row != null && present(row.getPayazaPin()));
         out.put("tenant", row != null && present(row.getPayazaTenant()) ? row.getPayazaTenant() : "live");
-        out.put("mtnCode", row == null ? null : row.getPayazaMtnCode());
-        out.put("telecelCode", row == null ? null : row.getPayazaTelecelCode());
-        out.put("atCode", row == null ? null : row.getPayazaAtCode());
         out.put("usable", pub && sec);
         return out;
     }
 
     /**
      * SA write of their branch Payaza bundle. Blank secret fields keep
-     * the saved value; codes/tenant always save as sent (blank code =
-     * cleared, so a wrong code can be removed); clear=true wipes the
-     * whole branch bundle back to platform (payout toggle included).
+     * the saved value; tenant saves as sent; clear=true wipes the
+     * whole branch bundle back to platform.
      */
     @Transactional
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setPayazaKeys(User sa, String publicKey, String secretKey,
-            String pin, String tenant, String mtnCode, String telecelCode, String atCode,
-            boolean clear) {
+            String tenant, boolean clear) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
             throw ApiException.forbidden("Only a super admin can set Payaza credentials for their branch.");
         }
@@ -1909,9 +1880,7 @@ public class GatewayService {
         if (clear) {
             setting.setGhPayazaPublicKey(null); setting.setGhPayazaPublicKeyLast4(null);
             setting.setGhPayazaSecretKey(null); setting.setGhPayazaSecretKeyLast4(null);
-            setting.setGhPayazaPin(null); setting.setGhPayazaTenant(null);
-            setting.setGhPayazaMtnCode(null); setting.setGhPayazaTelecelCode(null);
-            setting.setGhPayazaAtCode(null);
+            setting.setGhPayazaTenant(null);
         } else {
             if (present(publicKey)) {
                 var v = publicKey.trim();
@@ -1923,13 +1892,8 @@ public class GatewayService {
                 setting.setGhPayazaSecretKey(encryptOrThrow(v));
                 setting.setGhPayazaSecretKeyLast4(last4(v));
             }
-            var pinV = requirePayazaPin(pin);
-            if (pinV != null) setting.setGhPayazaPin(encryptOrThrow(pinV));
             var tenantV = requirePayazaTenant(tenant);
             if (tenantV != null) setting.setGhPayazaTenant(tenantV);
-            setting.setGhPayazaMtnCode(cleanCode(mtnCode));
-            setting.setGhPayazaTelecelCode(cleanCode(telecelCode));
-            setting.setGhPayazaAtCode(cleanCode(atCode));
             boolean pub = present(setting.getGhPayazaPublicKey());
             boolean sec = present(setting.getGhPayazaSecretKey());
             if (pub != sec) {
@@ -1943,9 +1907,9 @@ public class GatewayService {
         var after = payazaKeyStatus(sa.getId());
         auditService.log(sa.getId(), "SET_PAYAZA_KEYS", "branch_gateway_settings", saved.getId(),
                 Map.of("publicKeySet", before.get("publicKeySet"), "secretKeySet", before.get("secretKeySet"),
-                        "pinSet", before.get("pinSet"), "tenant", String.valueOf(before.get("tenant"))),
+                        "tenant", String.valueOf(before.get("tenant"))),
                 Map.of("publicKeySet", after.get("publicKeySet"), "secretKeySet", after.get("secretKeySet"),
-                        "pinSet", after.get("pinSet"), "tenant", String.valueOf(after.get("tenant"))), null);
+                        "tenant", String.valueOf(after.get("tenant"))), null);
         return after;
     }
 
@@ -1953,8 +1917,7 @@ public class GatewayService {
     @Transactional
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setPlatformPayazaKey(User owner, String publicKey, String secretKey,
-            String pin, String tenant, String mtnCode, String telecelCode, String atCode,
-            boolean clear) {
+            String tenant, boolean clear) {
         if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
             throw ApiException.forbidden("Only the site owner can set the platform Payaza credentials.");
         }
@@ -1974,13 +1937,8 @@ public class GatewayService {
                 row.setEncryptedSecretKey(encryptOrThrow(v));
                 row.setSecretKeyLast4(last4(v));
             }
-            var pinV = requirePayazaPin(pin);
-            if (pinV != null) row.setPayazaPin(encryptOrThrow(pinV));
             var tenantV = requirePayazaTenant(tenant);
             if (tenantV != null) row.setPayazaTenant(tenantV);
-            row.setPayazaMtnCode(cleanCode(mtnCode));
-            row.setPayazaTelecelCode(cleanCode(telecelCode));
-            row.setPayazaAtCode(cleanCode(atCode));
             boolean pub = present(row.getPayazaPublicKey());
             boolean sec = present(row.getEncryptedSecretKey());
             if (pub != sec) {
@@ -1993,9 +1951,9 @@ public class GatewayService {
         var after = platformPayazaKeyStatus();
         auditService.log(owner.getId(), "SET_PLATFORM_PAYAZA_KEYS", "platform_gateway_keys", null,
                 Map.of("publicKeySet", before.get("publicKeySet"), "secretKeySet", before.get("secretKeySet"),
-                        "pinSet", before.get("pinSet"), "tenant", String.valueOf(before.get("tenant"))),
+                        "tenant", String.valueOf(before.get("tenant"))),
                 Map.of("publicKeySet", after.get("publicKeySet"), "secretKeySet", after.get("secretKeySet"),
-                        "pinSet", after.get("pinSet"), "tenant", String.valueOf(after.get("tenant"))), null);
+                        "tenant", String.valueOf(after.get("tenant"))), null);
         return after;
     }
 
@@ -2008,20 +1966,10 @@ public class GatewayService {
         String pPub = row == null ? null : decryptOrNull(row.getPayazaPublicKey());
         String pSec = row == null ? null : decryptOrNull(row.getEncryptedSecretKey());
         boolean branch = present(bPub) && present(bSec);
-        String pin = s == null ? null : decryptOrNull(s.getGhPayazaPin());
-        if (!present(pin) && row != null) pin = decryptOrNull(row.getPayazaPin());
         String tenant = s != null && present(s.getGhPayazaTenant()) ? s.getGhPayazaTenant()
                 : row != null && present(row.getPayazaTenant()) ? row.getPayazaTenant() : "live";
-        java.util.function.Function<String[], String> pick = pair ->
-                present(pair[0]) ? pair[0] : pair[1];
-        String mtn = pick.apply(new String[]{s == null ? null : s.getGhPayazaMtnCode(),
-                row == null ? null : row.getPayazaMtnCode()});
-        String telecel = pick.apply(new String[]{s == null ? null : s.getGhPayazaTelecelCode(),
-                row == null ? null : row.getPayazaTelecelCode()});
-        String at = pick.apply(new String[]{s == null ? null : s.getGhPayazaAtCode(),
-                row == null ? null : row.getPayazaAtCode()});
-        return new PayazaCredentials(branch ? bPub : pPub, branch ? bSec : pSec, pin,
-                tenant, mtn, telecel, at,
+        return new PayazaCredentials(branch ? bPub : pPub, branch ? bSec : pSec,
+                tenant,
                 branch ? "branch" : (present(pPub) && present(pSec) ? "platform" : "none"));
     }
 
@@ -2033,31 +1981,6 @@ public class GatewayService {
     public PayazaCredentials payazaCredentialsForUserId(UUID userId) {
         var saId = resolveBranchSuperAdminId(userId);
         return payazaCredentialsForBranch(saId.orElse(null));
-    }
-
-    /**
-     * SA Payout tab gate (v276 correction): Payaza selected as the
-     * Ghana gateway AND set up (keys + PIN + all network codes).
-     * Returns a plain reason when not ready.
-     */
-    public Map<String, Object> payazaPayoutReadiness(UUID saId) {
-        var setting = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
-        String gh = setting == null ? platformDefaultGh() : setting.getGhGateway();
-        var creds = payazaCredentialsForBranch(saId);
-        var out = new LinkedHashMap<String, Object>();
-        out.put("selected", "PAYAZA".equals(gh));
-        out.put("tenant", creds.tenant());
-        out.put("credentialSource", creds.source());
-        String reason = null;
-        if (!"PAYAZA".equals(gh)) reason = "Select Payaza in Gateways to use payout.";
-        else if (!creds.usable()) reason = "Finish Payaza setup in Gateways — save your keys.";
-        else if (creds.pin() == null || creds.pin().isBlank())
-            reason = "Finish Payaza setup in Gateways — save your transaction PIN.";
-        else if (!creds.allCodesPresent())
-            reason = "Finish Payaza setup in Gateways — paste network codes.";
-        out.put("ready", reason == null);
-        out.put("reason", reason);
-        return out;
     }
 
     /** Platform-only bundle (owner Test connection). */

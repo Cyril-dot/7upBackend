@@ -57,32 +57,21 @@ public class PlatformGatewayKey {
     @Column(name = "key_mode", length = 10)
     private String keyMode;
 
-    // Payaza only (v276): public key + transaction PIN (both encrypted;
-    // PIN never rendered back), tenant test|live, Ghana network bank
-    // codes (SA-pasted from Payaza's sheet, never invented). The PAYAZA row stores its secret
-    // key in encrypted_secret_key above. Nullable columns only.
+    // Payaza only (v276): public key (encrypted), tenant test|live.
+    // The PAYAZA row stores its secret key in encrypted_secret_key
+    // above. Ghana network codes are hardcoded (v277); the v276
+    // PIN/code columns are orphaned in the DB and ignored.
+    // Nullable columns only.
     @Column(name = "payaza_public_key", length = 500)
     private String payazaPublicKey;
 
     @Column(name = "payaza_public_key_last4", length = 10)
     private String payazaPublicKeyLast4;
 
-    @Column(name = "payaza_pin", length = 500)
-    private String payazaPin;
-
     @Column(name = "payaza_tenant", length = 10)
     private String payazaTenant;
 
-    @Column(name = "payaza_mtn_code", length = 30)
-    private String payazaMtnCode;
-
-    @Column(name = "payaza_telecel_code", length = 30)
-    private String payazaTelecelCode;
-
-    @Column(name = "payaza_at_code", length = 30)
-    private String payazaAtCode;
-
-
+    
     @Column(name = "updated_at")
     private Instant updatedAt;
 }

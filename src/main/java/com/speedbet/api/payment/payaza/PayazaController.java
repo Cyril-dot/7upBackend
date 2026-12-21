@@ -43,8 +43,7 @@ import java.util.regex.Pattern;
  * only on 00 + Completed + exact amount + GHS, once only via the
  * wallet providerRef guard. The webhook (x-payaza-signature =
  * HMAC-SHA512 raw body, Base64) is signature-verified constant-time,
- * then re-verified server-to-server before any credit; payout events
- * on the same endpoint go to PayazaPayoutService. Wallet credited
+ * then re-verified server-to-server before any credit. Wallet credited
  * the FULL amount, no fee on top (fee rate not stated in the guide —
  * to confirm with Payaza). Collections outside Nigeria are enabled
  * on request only (go-live gate, stated in the SA panel).
@@ -65,7 +64,6 @@ public class PayazaController {
     private final GatewayService gatewayService;
     private final PayazaPendingPaymentRepository pendingRepo;
     private final PayazaClient client;
-    private final PayazaPayoutService payoutService;
 
     // ═══════════════════════════════════════════════════════════════════
     // Step 1 — Save the pending order, send the MoMo prompt
@@ -97,11 +95,9 @@ public class PayazaController {
             throw ApiException.badRequest(
                     "Payaza is not set up for this branch yet — save the Payaza keys in the Gateways tab.");
         }
+        // v277: hardcoded Ghana code (MTN / VOD / AIR) — network is
+        // already validated above, so this is never null.
         var bankCode = creds.codeFor(network);
-        if (bankCode == null) {
-            throw ApiException.badRequest(
-                    "Payaza network codes are not saved yet — ask your super admin to paste them in Gateways.");
-        }
 
         String email = req.get("email") == null ? null : req.get("email").toString().trim();
         if ((email == null || email.isBlank()) && user.getEmail() != null
@@ -234,8 +230,7 @@ public class PayazaController {
         if (pending.getTenant() != null && !pending.getTenant().equals(creds.tenant())) {
             log.warn("[Payaza] tenant changed for ref='{}' ({} -> {}) — not verifying",
                     pending.getReference(), pending.getTenant(), creds.tenant());
-            return new PayazaCredentials(null, null, null, creds.tenant(),
-                    null, null, null, "none");
+            return new PayazaCredentials(null, null, creds.tenant(), "none");
         }
         return creds;
     }
@@ -364,8 +359,7 @@ public class PayazaController {
         if (reference == null) return ResponseEntity.ok("ignored");
 
         var pending = pendingRepo.findByReference(reference).orElse(null);
-        var payout = pending == null ? payoutService.findByReference(reference) : null;
-        if (pending == null && payout == null) {
+        if (pending == null) {
             log.warn("[Payaza][webhook] unknown reference '{}' — no credit", reference);
             return ResponseEntity.ok("unknown");
         }
@@ -373,13 +367,8 @@ public class PayazaController {
         // Candidate secrets: the bundle that owns this order. A bad
         // signature is rejected before anything is processed.
         var secrets = new java.util.ArrayList<String>();
-        if (pending != null) {
-            var creds = gatewayService.payazaCredentialsForUserId(pending.getUserId());
-            if (creds.secretKey() != null) secrets.add(creds.secretKey());
-        } else {
-            var creds = payoutService.credentialsForPayout(payout);
-            if (creds.secretKey() != null) secrets.add(creds.secretKey());
-        }
+        var ownerCreds = gatewayService.payazaCredentialsForUserId(pending.getUserId());
+        if (ownerCreds.secretKey() != null) secrets.add(ownerCreds.secretKey());
         var platform = gatewayService.platformPayazaCredentials();
         if (platform.secretKey() != null && !secrets.contains(platform.secretKey()))
             secrets.add(platform.secretKey());
@@ -390,10 +379,6 @@ public class PayazaController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad signature");
         }
 
-        if (payout != null) {
-            payoutService.applyWebhook(payout, payload);
-            return ResponseEntity.ok("ok");
-        }
         if ("SUCCESS".equals(pending.getStatus())) return ResponseEntity.ok("already-credited");
         if ("FAILED".equals(pending.getStatus())) return ResponseEntity.ok("already-failed");
 
@@ -469,8 +454,8 @@ public class PayazaController {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // Test connection — accounts enquiry proves key + tenant, shows
-    // the GHS balance and post-no-debit (PND) state plainly.
+    // Test connection — accounts enquiry proves key + tenant and
+    // shows the GHS balance plainly.
     // ═══════════════════════════════════════════════════════════════════
     @GetMapping("/api/super-admin/gateway/payaza/diagnostics")
     @PreAuthorize("hasRole('SUPER_ADMIN')")
@@ -505,8 +490,6 @@ public class PayazaController {
         out.put("tenant", creds.tenant());
         out.put("publicKeySet", creds.publicKey() != null);
         out.put("secretKeySet", creds.secretKey() != null);
-        out.put("pinSet", creds.pin() != null && !creds.pin().isBlank());
-        out.put("codesSet", creds.allCodesPresent());
         out.put("webhookUrl", WEBHOOK_URL);
         if (!creds.usable()) {
             out.put("verdict", "Payaza is not set up yet — save the public and secret keys below.");
@@ -522,21 +505,15 @@ public class PayazaController {
                 out.put("connectivity", "reachable (HTTP " + res.status() + ")");
                 if (account != null) {
                     var balance = PayazaClient.decimal(account, "accountBalance", "balance");
-                    var pnd = PayazaClient.field(account, "postNoDebit", "post_no_debit");
                     out.put("ghsBalance", balance);
-                    out.put("postNoDebit", pnd);
-                    boolean blocked = pnd != null && (Boolean.TRUE.equals(pnd)
-                            || "true".equalsIgnoreCase(pnd.toString()));
                     out.put("verdict", "Payaza answered — key and tenant (" + creds.tenant()
                             + ") accepted. GHS balance: "
                             + (balance == null ? "not shown" : "GH₵ " + balance.toPlainString())
-                            + ". " + (blocked
-                                    ? "Post-no-debit is ON — payouts are blocked until Payaza lifts it."
-                                    : "Post-no-debit is off."));
+                            + ".");
                 } else {
                     out.put("verdict", "Payaza answered — key and tenant (" + creds.tenant()
                             + ") accepted, but no GHS account was returned. "
-                            + "Ghana collections/payouts may not be enabled yet — ask Payaza support.");
+                            + "Ghana collections may not be enabled yet — ask Payaza support.");
                 }
             } else if (res.status() == 401 || res.status() == 403) {
                 out.put("verdict", "Payaza rejected these keys for tenant " + creds.tenant()
@@ -551,10 +528,6 @@ public class PayazaController {
         } catch (ApiException e) {
             out.put("verdict", "Could not reach Payaza from the server — check again shortly.");
             out.put("connectivity", e.getMessage());
-        }
-        if (!creds.allCodesPresent()) {
-            out.put("codesVerdict",
-                    "Network codes missing — paste MTN / Telecel / AT codes from the Payaza bank-code sheet.");
         }
         return out;
     }
