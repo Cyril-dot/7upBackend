@@ -80,7 +80,18 @@ public class JwtAuthFilter extends OncePerRequestFilter {
             return;
         }
 
-        if (username != null && SecurityContextHolder.getContext().getAuthentication() == null) {
+        if (username == null || username.isBlank()) {
+            // v275: a signed token with no subject used to fall through
+            // unauthenticated into Spring's bare 403 (no JSON body), which
+            // the frontend could only show as "Request failed (401).".
+            // Public paths ignore it; protected paths get the same clean
+            // 401 + message as every other dead token.
+            if (isPublicPath(req)) { chain.doFilter(req, res); return; }
+            reject(res, "Invalid token");
+            return;
+        }
+
+        if (SecurityContextHolder.getContext().getAuthentication() == null) {
             org.springframework.security.core.userdetails.UserDetails userDetails;
             try {
                 userDetails = userDetailsService.loadUserByUsername(username);
