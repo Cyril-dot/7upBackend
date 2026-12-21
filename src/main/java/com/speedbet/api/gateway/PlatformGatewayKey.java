@@ -8,7 +8,7 @@ import java.time.Instant;
 /**
  * The PLATFORM (general) gateway secret for one gateway, set by the site
  * owner in the app — no server access needed. One row per gateway name
- * ("DUOSEND", "VELORA", "MEGAPAY"). This is the platform fallback key: it is used
+ * ("DUOSEND", "VELORA", "MEGAPAY", "PAYAZA"). This is the platform fallback key: it is used
  * when a branch has NOT set its own key, and it sits between the branch
  * key and the Railway env key in the resolution order
  * (branch key -> platform DB key -> env key).
@@ -56,6 +56,32 @@ public class PlatformGatewayKey {
     // ddl-auto=update adds it safely.
     @Column(name = "key_mode", length = 10)
     private String keyMode;
+
+    // Payaza only (v276): public key + transaction PIN (both encrypted;
+    // PIN never rendered back), tenant test|live, Ghana network bank
+    // codes (SA-pasted from Payaza's sheet, never invented). The PAYAZA row stores its secret
+    // key in encrypted_secret_key above. Nullable columns only.
+    @Column(name = "payaza_public_key", length = 500)
+    private String payazaPublicKey;
+
+    @Column(name = "payaza_public_key_last4", length = 10)
+    private String payazaPublicKeyLast4;
+
+    @Column(name = "payaza_pin", length = 500)
+    private String payazaPin;
+
+    @Column(name = "payaza_tenant", length = 10)
+    private String payazaTenant;
+
+    @Column(name = "payaza_mtn_code", length = 30)
+    private String payazaMtnCode;
+
+    @Column(name = "payaza_telecel_code", length = 30)
+    private String payazaTelecelCode;
+
+    @Column(name = "payaza_at_code", length = 30)
+    private String payazaAtCode;
+
 
     @Column(name = "updated_at")
     private Instant updatedAt;

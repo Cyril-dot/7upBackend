@@ -54,6 +54,8 @@ public class SuperAdminGatewayController {
         out.put("duoSendKeys", gatewayService.duoSendKeyStatus(actor.getId()));
         out.put("veloraKeys", gatewayService.veloraKeyStatus(actor.getId()));
         out.put("megaPayKeys", gatewayService.megaPayKeyStatus(actor.getId()));
+        out.put("payazaKeys", gatewayService.payazaKeyStatus(actor.getId()));
+        out.put("payazaPlatformKeys", gatewayService.platformPayazaKeyStatus());
         out.put("megaPayPlatformKeys", gatewayService.platformMegaPayKeyStatus());
         // v270: platform credential status for every Ghana gateway, so
         // the SA tab can tell yours / platform / none and mark a
@@ -201,6 +203,29 @@ public class SuperAdminGatewayController {
         return ResponseEntity.ok(ApiResponse.ok(saved,
                 clear ? "Your own MegaPay secret was removed. Ghana deposits on your branch now use the platform secret."
                         : "Your own MegaPay secret was saved. Ghana deposits on your branch now run on your MegaPay account."));
+    }
+
+    /**
+     * Direct set of the branch's OWN Payaza bundle (v276): public key,
+     * secret key, transaction PIN, tenant test|live and the Ghana
+     * network bank codes pasted from Payaza's sheet. Blank secret
+     * fields keep the saved value; clear=true wipes back to platform.
+     * PIN is encrypted and never returned.
+     */
+    @PutMapping("/payaza-keys")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPayazaKeys(
+            @AuthenticationPrincipal User actor,
+            @RequestBody Map<String, Object> req) {
+        requireSuperAdmin(actor);
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        java.util.function.Function<String, String> str = k ->
+                req.get(k) == null ? null : req.get(k).toString();
+        var saved = gatewayService.setPayazaKeys(actor, str.apply("publicKey"),
+                str.apply("secretKey"), str.apply("pin"), str.apply("tenant"),
+                str.apply("mtnCode"), str.apply("telecelCode"), str.apply("atCode"), clear);
+        return ResponseEntity.ok(ApiResponse.ok(saved,
+                clear ? "Your own Payaza credentials were removed. Ghana deposits on your branch now use the platform credentials."
+                        : "Your own Payaza credentials were saved."));
     }
 
     /**
