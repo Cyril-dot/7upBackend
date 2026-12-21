@@ -359,6 +359,24 @@ public class VeloraController {
         }
 
         var status = stringField(created, "status");
+        if (isTerminalFailure(status)) {
+            // Initialize itself failed: record the provider reason
+            // verbatim and answer failed — never redirect to checkout.
+            var reason = extractErrorMessageFromMap(created);
+            markFailed(pending, reason);
+            recordInitFailure("initialize-failed", reason, maskPhone(phone));
+            log.warn("[Velora][init] initialize status='{}' ref='{}' reason='{}'",
+                    status, reference, reason);
+            var out = new LinkedHashMap<String, Object>();
+            out.put("reference", reference);
+            out.put("credited", false);
+            out.put("status", "failed");
+            out.put("message", reason != null ? reason
+                    : "Payment failed or was cancelled. No money left your account.");
+            out.put("amount", amount);
+            out.put("currency", "GHS");
+            return ResponseEntity.ok(ApiResponse.ok(out));
+        }
         var checkoutUrl = stringField(created, "checkout_url");
         if (checkoutUrl == null) checkoutUrl = stringField(created, "checkoutUrl");
         var returnedRef = stringField(created, "reference");
@@ -413,6 +431,7 @@ public class VeloraController {
         if (alreadyCredited.isPresent()) {
             log.info("[Velora][status] SHORT-CIRCUIT — ref='{}' already credited", ref);
             var out = new LinkedHashMap<String, Object>();
+            out.put("reference", ref);
             out.put("credited", false);
             out.put("status", "success");
             out.put("message", "Payment was already processed.");
@@ -425,6 +444,7 @@ public class VeloraController {
         if (pending == null) throw ApiException.badRequest("Unknown reference.");
         if ("SUCCESS".equals(pending.getStatus())) {
             var out = new LinkedHashMap<String, Object>();
+            out.put("reference", ref);
             out.put("credited", false);
             out.put("status", "success");
             out.put("message", "Payment was already processed.");
@@ -434,6 +454,7 @@ public class VeloraController {
         }
         if ("FAILED".equals(pending.getStatus())) {
             var out = new LinkedHashMap<String, Object>();
+            out.put("reference", ref);
             out.put("credited", false);
             out.put("status", "failed");
             out.put("message", pending.getFailureReason() != null
@@ -500,8 +521,10 @@ public class VeloraController {
             out.put("currency", "GHS");
             return out;
         }
-        if ("failed".equalsIgnoreCase(rawStatus)) {
+        if (isTerminalFailure(rawStatus)) {
             var reason = extractErrorMessageFromMap(verified);
+            log.warn("[Velora][verify] ref='{}' status='{}' reason='{}'",
+                    ref, rawStatus, reason);
             markFailed(pending, reason);
             var out = new LinkedHashMap<String, Object>();
             out.put("reference", ref);
@@ -614,13 +637,11 @@ public class VeloraController {
             return ResponseEntity.status(400).body("Invalid signature");
         }
 
-        if (!"payment.succeeded".equals(eventType)) {
-            log.info("[Velora][Webhook] Ignored event='{}'", eventType);
-            return ResponseEntity.ok("Ignored");
-        }
         if (refFromPayload == null || refFromPayload.isBlank()) {
-            log.error("[Velora][Webhook] payment.succeeded without a reference");
-            return ResponseEntity.status(400).body("Missing reference");
+            // Signed but carries no reference: nothing to verify or
+            // record. Acknowledge so Velora stops retrying.
+            log.info("[Velora][Webhook] Ignored event='{}' (no reference)", eventType);
+            return ResponseEntity.ok("Ignored");
         }
         var pending = pendingRepo.findByReference(refFromPayload).orElse(null);
         if (pending == null) {
@@ -645,6 +666,15 @@ public class VeloraController {
             return ResponseEntity.status(500).body("Verify failed");
         }
         var rawStatus = stringField(verified, "status");
+        if (isTerminalFailure(rawStatus)) {
+            // Record the provider reason so the status endpoint can
+            // surface it verbatim when the customer returns.
+            var reason = extractErrorMessageFromMap(verified);
+            if (!"FAILED".equals(pending.getStatus())) markFailed(pending, reason);
+            log.warn("[Velora][Webhook] ref='{}' status='{}' reason='{}' — marked failed",
+                    refFromPayload, rawStatus, reason);
+            return ResponseEntity.ok("OK-FAILED-RECORDED");
+        }
         if (!"success".equalsIgnoreCase(rawStatus)) {
             log.warn("[Velora][Webhook] Verify says status='{}' for ref='{}' — NOT crediting",
                     rawStatus, refFromPayload);
@@ -693,9 +723,11 @@ public class VeloraController {
                     boolean credited = creditFromVerified(pending, verified);
                     log.info("[Velora][reconcile] ref='{}' {} in background",
                             pending.getReference(), credited ? "credited" : "already credited");
-                } else if ("failed".equalsIgnoreCase(rawStatus)) {
-                    markFailed(pending, extractErrorMessageFromMap(verified));
-                    log.info("[Velora][reconcile] ref='{}' failed — dropping", pending.getReference());
+                } else if (isTerminalFailure(rawStatus)) {
+                    var reason = extractErrorMessageFromMap(verified);
+                    markFailed(pending, reason);
+                    log.info("[Velora][reconcile] ref='{}' status='{}' reason='{}' — dropping",
+                            pending.getReference(), rawStatus, reason);
                 } else {
                     pending.setUpdatedAt(Instant.now());
                     pendingRepo.save(pending);
@@ -957,22 +989,50 @@ public class VeloraController {
         return null;
     }
 
-    @SuppressWarnings("unchecked")
+    /** Specific reason fields win over a generic message/detail. */
+    private static final String[] REASON_KEYS = {
+            "failure_reason", "failureReason", "failure_message",
+            "provider_message", "reason", "status_message", "error_message" };
+    private static final String[] GENERIC_KEYS = { "message", "detail", "code" };
+
+    /**
+     * The provider's exact failure reason, verbatim, from whichever
+     * field carries it (top level, data.* or error.*). Null only when
+     * the payload genuinely carries no reason — callers then fall back
+     * to plain guidance, never an invented reason.
+     */
     private String extractErrorMessageFromMap(Map<String, Object> map) {
+        var specific = extractReasonKeys(map, REASON_KEYS);
+        if (specific != null) return specific;
+        if (map != null && map.get("error") instanceof String es && !es.isBlank()) return es;
+        return extractReasonKeys(map, GENERIC_KEYS);
+    }
+
+    @SuppressWarnings("unchecked")
+    private String extractReasonKeys(Map<String, Object> map, String[] keys) {
         if (map == null) return null;
-        if (map.get("message") != null) return map.get("message").toString();
-        if (map.get("detail") != null) return map.get("detail").toString();
-        if (map.get("error") instanceof Map<?, ?> em) {
-            var emMap = (Map<String, Object>) em;
-            if (emMap.get("message") != null) return emMap.get("message").toString();
-            if (emMap.get("detail") != null) return emMap.get("detail").toString();
-            if (emMap.get("code") != null) return emMap.get("code").toString();
+        for (var key : keys) {
+            var v = map.get(key);
+            if (v != null && !v.toString().isBlank()) return v.toString().trim();
         }
-        if (map.get("error") instanceof String es && !es.isBlank()) return es;
         if (map.get("data") instanceof Map<?, ?> dm) {
-            return extractErrorMessageFromMap((Map<String, Object>) dm);
+            var nested = extractReasonKeys((Map<String, Object>) dm, keys);
+            if (nested != null) return nested;
+        }
+        if (map.get("error") instanceof Map<?, ?> em) {
+            return extractReasonKeys((Map<String, Object>) em, keys);
         }
         return null;
+    }
+
+    /** Statuses that end the payment with no credit (never pending). */
+    private boolean isTerminalFailure(String status) {
+        if (status == null) return false;
+        return switch (status.trim().toLowerCase()) {
+            case "failed", "cancelled", "canceled", "expired",
+                 "declined", "rejected" -> true;
+            default -> false;
+        };
     }
 
     // ─── Response-shape helpers (defensive: top level or data.*) ─────────────
