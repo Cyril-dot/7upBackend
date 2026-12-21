@@ -34,7 +34,7 @@ public class BranchGatewaySetting {
     @Column(name = "super_admin_id", nullable = false, unique = true)
     private UUID superAdminId;
 
-    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY. */
+    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYAZA. */
     @Column(name = "gh_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ghGateway = "AKWAPAY";
@@ -215,6 +215,46 @@ public class BranchGatewaySetting {
 
     @Column(name = "gh_megapay_key_mode", length = 10)
     private String ghMegapayKeyMode;
+
+    // ── Ghana: this branch's OWN Payaza credentials (v276) ─────────────
+    // Encrypted with GatewaySecretCrypto (server env GATEWAY_KEY_SECRET).
+    // Payaza needs the public key (Authorization: Payaza base64(public)),
+    // the secret key (webhook HMAC-SHA512) and, for payouts, the
+    // transaction PIN. The PIN is encrypted like the keys and is NEVER
+    // rendered back — status carries set/unset only. Tenant is test|live
+    // (plain). Network bank codes are SA-pasted from Payaza's bank-code
+    // sheet — the guide gives no Ghana values, so none are invented and
+    // the fields start empty; deposits say plainly when a code is
+    // missing. Same codes serve collections and payout bank_code.
+    // Payout is an SA-side tool (Payout tab), never user-withdrawal automation.
+    // Nullable columns only, so ddl-auto=update adds them safely.
+    @Column(name = "gh_payaza_public_key", length = 500)
+    private String ghPayazaPublicKey;
+
+    @Column(name = "gh_payaza_public_key_last4", length = 10)
+    private String ghPayazaPublicKeyLast4;
+
+    @Column(name = "gh_payaza_secret_key", length = 500)
+    private String ghPayazaSecretKey;
+
+    @Column(name = "gh_payaza_secret_key_last4", length = 10)
+    private String ghPayazaSecretKeyLast4;
+
+    @Column(name = "gh_payaza_pin", length = 500)
+    private String ghPayazaPin;
+
+    @Column(name = "gh_payaza_tenant", length = 10)
+    private String ghPayazaTenant;
+
+    @Column(name = "gh_payaza_mtn_code", length = 30)
+    private String ghPayazaMtnCode;
+
+    @Column(name = "gh_payaza_telecel_code", length = 30)
+    private String ghPayazaTelecelCode;
+
+    @Column(name = "gh_payaza_at_code", length = 30)
+    private String ghPayazaAtCode;
+
 
     // ── Branch deposits maintenance mode (v161) ──────────────────────────
     // Null = deposits enabled (the default). A super admin flips this from

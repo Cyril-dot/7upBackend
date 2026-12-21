@@ -115,6 +115,7 @@ public class SiteOwnerGatewayController {
         out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
         out.put("veloraKeys", gatewayService.platformVeloraKeyStatus());
         out.put("megaPayKeys", gatewayService.platformMegaPayKeyStatus());
+        out.put("payazaKeys", gatewayService.platformPayazaKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
@@ -207,6 +208,28 @@ public class SiteOwnerGatewayController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> revealPlatformMegaPayKeys(
             @AuthenticationPrincipal User owner) {
         return ResponseEntity.ok(ApiResponse.ok(gatewayService.revealPlatformMegaPayKeys(owner)));
+    }
+
+    /**
+     * Site-owner write of the PLATFORM Payaza bundle (v276): public
+     * key, secret key, transaction PIN, tenant and Ghana network
+     * codes. Blank secret fields keep the saved value; clear=true
+     * removes the row. PIN is encrypted and never returned.
+     */
+    @PutMapping("/platform-keys/payaza")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformPayazaKey(
+            @AuthenticationPrincipal User owner,
+            @RequestBody Map<String, Object> req) {
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        java.util.function.Function<String, String> str = k ->
+                req.get(k) == null ? null : req.get(k).toString();
+        return ResponseEntity.ok(ApiResponse.ok(
+                gatewayService.setPlatformPayazaKey(owner, str.apply("publicKey"),
+                        str.apply("secretKey"), str.apply("pin"), str.apply("tenant"),
+                        str.apply("mtnCode"), str.apply("telecelCode"), str.apply("atCode"),
+                        clear),
+                clear ? "Platform Payaza credentials removed."
+                        : "Platform Payaza credentials saved."));
     }
 
 }
