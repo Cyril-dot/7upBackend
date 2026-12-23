@@ -56,6 +56,8 @@ public class SuperAdminGatewayController {
         out.put("megaPayKeys", gatewayService.megaPayKeyStatus(actor.getId()));
         out.put("payazaKeys", gatewayService.payazaKeyStatus(actor.getId()));
         out.put("payazaPlatformKeys", gatewayService.platformPayazaKeyStatus());
+        out.put("oneWalletKeys", gatewayService.oneWalletKeyStatus(actor.getId()));
+        out.put("oneWalletPlatformKeys", gatewayService.platformOneWalletKeyStatus());
         out.put("megaPayPlatformKeys", gatewayService.platformMegaPayKeyStatus());
         // v270: platform credential status for every Ghana gateway, so
         // the SA tab can tell yours / platform / none and mark a
@@ -225,6 +227,26 @@ public class SuperAdminGatewayController {
         return ResponseEntity.ok(ApiResponse.ok(saved,
                 clear ? "Your own Payaza credentials were removed. Ghana deposits on your branch now use the platform credentials."
                         : "Your own Payaza credentials were saved."));
+    }
+
+    /**
+     * Direct set of the branch's OWN One Wallet secret (v279):
+     * ok_test_.../ok_live_..., one key for Ghana, Nigeria and
+     * deposits. Blank keeps the saved value; clear=true wipes back
+     * to platform. Stored encrypted, never returned.
+     */
+    @PutMapping("/onewallet-keys")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setOneWalletKeys(
+            @AuthenticationPrincipal User actor,
+            @RequestBody Map<String, Object> req) {
+        requireSuperAdmin(actor);
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        var saved = gatewayService.setOneWalletKeys(actor,
+                req.get("secretKey") == null ? null : req.get("secretKey").toString(),
+                clear);
+        return ResponseEntity.ok(ApiResponse.ok(saved,
+                clear ? "Your own One Wallet key was removed. Your branch now uses the platform key."
+                        : "Your own One Wallet key was saved."));
     }
 
     /**

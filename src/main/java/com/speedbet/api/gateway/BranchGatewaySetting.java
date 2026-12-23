@@ -34,12 +34,12 @@ public class BranchGatewaySetting {
     @Column(name = "super_admin_id", nullable = false, unique = true)
     private UUID superAdminId;
 
-    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYAZA. */
+    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYAZA, ONEWALLET. */
     @Column(name = "gh_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ghGateway = "AKWAPAY";
 
-    /** Nigeria deposit gateway. Allowed: GMP, KORAPAY, MANUAL, FLUTTERWAVE. */
+    /** Nigeria deposit gateway. Allowed: GMP, KORAPAY, MANUAL, FLUTTERWAVE, ONEWALLET. */
     @Column(name = "ng_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ngGateway = "GMP";
@@ -237,6 +237,21 @@ public class BranchGatewaySetting {
 
     @Column(name = "gh_payaza_tenant", length = 10)
     private String ghPayazaTenant;
+
+    // ── This branch's OWN One Wallet secret (v279) ───────────────────
+    // One key (ok_test_.../ok_live_...) serves Ghana MoMo, Nigeria
+    // checkout deposits. Encrypted with GatewaySecretCrypto;
+    // mode (test|live) from the key prefix, stored beside it so
+    // panels can show it without decrypting. Blank = platform key.
+    // Nullable columns only, ddl-auto=update adds them safely.
+    @Column(name = "gh_onewallet_secret_key", length = 500)
+    private String ghOnewalletSecretKey;
+
+    @Column(name = "gh_onewallet_secret_key_last4", length = 10)
+    private String ghOnewalletSecretKeyLast4;
+
+    @Column(name = "gh_onewallet_key_mode", length = 10)
+    private String ghOnewalletKeyMode;
 
     
     // ── Branch deposits maintenance mode (v161) ──────────────────────────

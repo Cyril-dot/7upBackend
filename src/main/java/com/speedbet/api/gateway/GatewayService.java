@@ -69,8 +69,8 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "PAYAZA");
-    public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "PAYAZA", "ONEWALLET");
+    public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE", "ONEWALLET");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
     // number — MTN, Telecel, AirtelTigo, G-Money. Stored uppercase; the
@@ -145,14 +145,14 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYAZA.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYAZA, ONEWALLET.");
         return v;
     }
 
     private String requireNg(String ng) {
         if (ng == null || ng.isBlank()) throw ApiException.badRequest("A Nigeria gateway is required.");
         var v = ng.trim().toUpperCase();
-        if (!ALLOWED_NG.contains(v)) throw ApiException.badRequest("Nigeria gateway must be one of: GMP, KORAPAY, MANUAL, FLUTTERWAVE.");
+        if (!ALLOWED_NG.contains(v)) throw ApiException.badRequest("Nigeria gateway must be one of: GMP, KORAPAY, MANUAL, FLUTTERWAVE, ONEWALLET.");
         return v;
     }
 
@@ -348,6 +348,8 @@ public class GatewayService {
             out.put("ghGatewayLive", ghGatewayLiveFor(user, platformDefaultGh()));
             out.put("ghGatewayNotLiveReason", ghGatewayNotLiveReason(user, platformDefaultGh()));
             out.put("ngGateway", platformDefaultNg());
+            out.put("ngGatewayLive", ngGatewayLiveFor(user, platformDefaultNg()));
+            out.put("ngGatewayNotLiveReason", ngGatewayNotLiveReason(user, platformDefaultNg()));
             out.put("ngManualBank", null);
             out.put("ghManualMomo", null);
             out.put("ghManualMomoMerchant", null);
@@ -372,6 +374,8 @@ public class GatewayService {
         String ng = setting == null ? platformDefaultNg() : setting.getNgGateway();
         if (!ALLOWED_NG.contains(ng)) ng = platformDefaultNg();
         out.put("ngGateway", ng);
+        out.put("ngGatewayLive", ngGatewayLiveFor(user, ng));
+        out.put("ngGatewayNotLiveReason", ngGatewayNotLiveReason(user, ng));
         out.put("ngManualBank", ngManualBankRow(setting));
         out.put("ghManualMomo", ghManualMomoEnabled(setting) ? ghManualMomoRow(setting) : null);
         out.put("ghManualMomoMerchant", ghManualMomoMerchantEnabled(setting)
@@ -414,6 +418,8 @@ public class GatewayService {
                     var pc = payazaCredentialsFor(user);
                     return pc.usable();
                 }
+                case "ONEWALLET":
+                    return oneWalletCredentialsFor(user).usable();
                 case "MEGAPAY":
                     return (saId.isPresent()
                                 && branchMegaPaySecretKey(saId.get())
@@ -432,12 +438,40 @@ public class GatewayService {
         }
     }
 
-    /** Plain not-live reason for the deposit page (Payaza keys). */
+    /** Plain not-live reason for the deposit page (Payaza / One Wallet keys). */
     public String ghGatewayNotLiveReason(User user, String gh) {
         try {
-            if (!"PAYAZA".equals(gh)) return null;
-            var pc = payazaCredentialsFor(user);
-            if (!pc.usable()) return "No Payaza keys are saved for this branch. Ask your super admin to save them in Gateways.";
+            if ("PAYAZA".equals(gh)) {
+                var pc = payazaCredentialsFor(user);
+                if (!pc.usable()) return "No Payaza keys are saved for this branch. Ask your super admin to save them in Gateways.";
+                return null;
+            }
+            if ("ONEWALLET".equals(gh)) {
+                if (!oneWalletCredentialsFor(user).usable())
+                    return "No One Wallet key is saved for this branch. Ask your super admin to save it in Gateways.";
+                return null;
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** v279: Nigeria live check — only One Wallet is key-gated here. */
+    public boolean ngGatewayLiveFor(User user, String ng) {
+        try {
+            if ("ONEWALLET".equals(ng)) return oneWalletCredentialsFor(user).usable();
+            return true;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /** Plain not-live reason for the Nigeria deposit page. */
+    public String ngGatewayNotLiveReason(User user, String ng) {
+        try {
+            if ("ONEWALLET".equals(ng) && !oneWalletCredentialsFor(user).usable())
+                return "No One Wallet key is saved for this branch. Ask your super admin to save it in Gateways.";
             return null;
         } catch (Exception e) {
             return null;
@@ -1981,6 +2015,161 @@ public class GatewayService {
         return resolveBranchSuperAdmin(user);
     }
 
+
+    // ─── One Wallet credentials (v279) ─────────────────────────────────
+    // One secret key (ok_test_.../ok_live_...) serves Ghana MoMo,
+    // Nigeria checkout deposits. Branch key (SA-set) else
+    // platform key (owner-set); no env fallback. Encrypted at rest;
+    // status is masked only (set/unset + last4 + mode).
+
+    public record OneWalletCredentials(String secretKey, String mode, String source) {
+        public boolean usable() {
+            return secretKey != null && !secretKey.isBlank() && mode != null;
+        }
+    }
+
+    private static String oneWalletMode(String secretKey) {
+        if (secretKey == null) return null;
+        var v = secretKey.trim();
+        if (v.startsWith("ok_test_") && v.length() > 8) return "test";
+        if (v.startsWith("ok_live_") && v.length() > 8) return "live";
+        return null;
+    }
+
+    private static String requireOneWalletSecret(String raw) {
+        var v = raw == null ? "" : raw.trim();
+        if (oneWalletMode(v) == null) {
+            throw ApiException.badRequest(
+                    "One Wallet secret key must start with ok_test_ or ok_live_ — paste the secret key from One Wallet.");
+        }
+        return v;
+    }
+
+    /** Masked branch One Wallet status — set/unset + last4 + mode only. */
+    public Map<String, Object> oneWalletKeyStatus(UUID saId) {
+        var s = settingRepo.findBySuperAdminId(saId).orElse(null);
+        boolean set = s != null && present(s.getGhOnewalletSecretKey());
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", set);
+        out.put("secretKeyLast4", set ? s.getGhOnewalletSecretKeyLast4() : null);
+        out.put("mode", set ? s.getGhOnewalletKeyMode() : null);
+        out.put("usable", set);
+        return out;
+    }
+
+    /** Masked platform One Wallet status — set/unset + last4 + mode only. */
+    public Map<String, Object> platformOneWalletKeyStatus() {
+        var row = platformKeyRepo.findById("ONEWALLET").orElse(null);
+        boolean set = row != null && present(row.getEncryptedSecretKey());
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", set);
+        out.put("secretKeyLast4", set ? row.getSecretKeyLast4() : null);
+        out.put("mode", set ? row.getKeyMode() : null);
+        out.put("usable", set);
+        return out;
+    }
+
+    /**
+     * SA write of their branch One Wallet secret. Blank keeps the
+     * saved value; clear=true wipes back to platform.
+     */
+    @Transactional
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
+    public Map<String, Object> setOneWalletKeys(User sa, String secretKey, boolean clear) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can set the One Wallet key for their branch.");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId())
+                .orElseGet(() -> BranchGatewaySetting.builder()
+                        .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
+        var before = oneWalletKeyStatus(sa.getId());
+        if (clear) {
+            setting.setGhOnewalletSecretKey(null);
+            setting.setGhOnewalletSecretKeyLast4(null);
+            setting.setGhOnewalletKeyMode(null);
+        } else {
+            if (!present(secretKey)) {
+                throw ApiException.badRequest("Paste the One Wallet secret key, or use Use platform.");
+            }
+            var v = requireOneWalletSecret(secretKey);
+            setting.setGhOnewalletSecretKey(encryptOrThrow(v));
+            setting.setGhOnewalletSecretKeyLast4(last4(v));
+            setting.setGhOnewalletKeyMode(oneWalletMode(v));
+        }
+        setting.setUpdatedBy(sa.getId());
+        setting.setUpdatedAt(Instant.now());
+        var saved = settingRepo.save(setting);
+        var after = oneWalletKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "SET_ONEWALLET_KEYS", "branch_gateway_settings", saved.getId(),
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "mode", String.valueOf(before.get("mode"))),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "mode", String.valueOf(after.get("mode"))), null);
+        return after;
+    }
+
+    /** Owner write of the platform One Wallet secret. Same rules. */
+    @Transactional
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
+    public Map<String, Object> setPlatformOneWalletKey(User owner, String secretKey, boolean clear) {
+        if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
+            throw ApiException.forbidden("Only the site owner can set the platform One Wallet key.");
+        }
+        var before = platformOneWalletKeyStatus();
+        if (clear) {
+            platformKeyRepo.deleteById("ONEWALLET");
+        } else {
+            if (!present(secretKey)) {
+                throw ApiException.badRequest("Paste the One Wallet secret key, or use Remove.");
+            }
+            var v = requireOneWalletSecret(secretKey);
+            var row = platformKeyRepo.findById("ONEWALLET")
+                    .orElseGet(() -> PlatformGatewayKey.builder().gateway("ONEWALLET").build());
+            row.setEncryptedSecretKey(encryptOrThrow(v));
+            row.setSecretKeyLast4(last4(v));
+            row.setKeyMode(oneWalletMode(v));
+            row.setUpdatedAt(Instant.now());
+            platformKeyRepo.save(row);
+        }
+        var after = platformOneWalletKeyStatus();
+        auditService.log(owner.getId(), "SET_PLATFORM_ONEWALLET_KEYS", "platform_gateway_keys", null,
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "mode", String.valueOf(before.get("mode"))),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "mode", String.valueOf(after.get("mode"))), null);
+        return after;
+    }
+
+    /** Resolved One Wallet key for a branch (branch wins, else platform). */
+    public OneWalletCredentials oneWalletCredentialsForBranch(UUID saId) {
+        var s = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
+        String branchKey = s == null ? null : decryptOrNull(s.getGhOnewalletSecretKey());
+        if (present(branchKey) && oneWalletMode(branchKey) != null) {
+            return new OneWalletCredentials(branchKey, oneWalletMode(branchKey), "branch");
+        }
+        var row = platformKeyRepo.findById("ONEWALLET").orElse(null);
+        String platformKey = row == null ? null : decryptOrNull(row.getEncryptedSecretKey());
+        if (present(platformKey) && oneWalletMode(platformKey) != null) {
+            return new OneWalletCredentials(platformKey, oneWalletMode(platformKey), "platform");
+        }
+        return new OneWalletCredentials(null, null, "none");
+    }
+
+    public OneWalletCredentials oneWalletCredentialsFor(User user) {
+        var saId = user == null ? Optional.<UUID>empty() : resolveBranchSuperAdmin(user);
+        return oneWalletCredentialsForBranch(saId.orElse(null));
+    }
+
+    public OneWalletCredentials oneWalletCredentialsForUserId(UUID userId) {
+        var saId = resolveBranchSuperAdminId(userId);
+        return oneWalletCredentialsForBranch(saId.orElse(null));
+    }
+
+    /** Platform-only key (owner Test connection). */
+    public OneWalletCredentials platformOneWalletCredentials() {
+        return oneWalletCredentialsForBranch(null);
+    }
+
     public Map<String, Object> requestRowOrNull(UUID superAdminId) {
         return requestRepo.findBySuperAdminIdAndStatus(superAdminId, "PENDING")
                 .map(this::requestRow).orElse(null);
@@ -2168,8 +2357,8 @@ public class GatewayService {
         }
         if (ng != null && !ng.isBlank()) {
             ngV = ng.trim().toUpperCase();
-            if (!"MANUAL".equals(ngV) && !"FLUTTERWAVE".equals(ngV)) {
-                throw ApiException.badRequest("Nigeria gateway is manual bank transfer or Flutterwave.");
+            if (!"MANUAL".equals(ngV) && !"FLUTTERWAVE".equals(ngV) && !"ONEWALLET".equals(ngV)) {
+                throw ApiException.badRequest("Nigeria gateway is manual bank transfer, Flutterwave or One Wallet.");
             }
         }
         if (ghV == null && ngV == null) {
