@@ -116,6 +116,7 @@ public class SiteOwnerGatewayController {
         out.put("veloraKeys", gatewayService.platformVeloraKeyStatus());
         out.put("megaPayKeys", gatewayService.platformMegaPayKeyStatus());
         out.put("payazaKeys", gatewayService.platformPayazaKeyStatus());
+        out.put("oneWalletKeys", gatewayService.platformOneWalletKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
 
@@ -229,6 +230,22 @@ public class SiteOwnerGatewayController {
                         str.apply("secretKey"), str.apply("tenant"), clear),
                 clear ? "Platform Payaza credentials removed."
                         : "Platform Payaza credentials saved."));
+    }
+
+    /**
+     * Site-owner write of the PLATFORM One Wallet secret (v279):
+     * ok_test_.../ok_live_.... clear=true removes the row.
+     */
+    @PutMapping("/platform-keys/onewallet")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformOneWalletKey(
+            @AuthenticationPrincipal User owner,
+            @RequestBody Map<String, Object> req) {
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        String secretKey = req.get("secretKey") == null ? null : String.valueOf(req.get("secretKey"));
+        return ResponseEntity.ok(ApiResponse.ok(
+                gatewayService.setPlatformOneWalletKey(owner, secretKey, clear),
+                clear ? "Platform One Wallet key removed."
+                        : "Platform One Wallet key saved."));
     }
 
 }
