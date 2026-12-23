@@ -47,6 +47,14 @@ import java.util.regex.Pattern;
  * v280: confirmation in background only — checkout is never opened
  * (embedded/modal/redirect next_action types poll like the rest);
  * Nigeria One Wallet removed (checkout-only in the guide).
+ * v281: direct embed — init/status hand the browser only intentId,
+ * clientSecret (next_action.client_secret ?? client_secret),
+ * autoPrompt, promptSent, total/fee/credit, expiresAt; the page
+ * confirms in place via embed.js OneWallet.confirm (prompt fires,
+ * zero redirect, checkout_url fallback NEVER sent or used).
+ * Fulfilment stays signed webhook + server re-read, never the
+ * browser result alone. Client secret is intent-scoped, never
+ * logged.
  * Credit ONLY on a re-queried
  * intent with status succeeded + our reference + currency +
  * merchant_amount (credited exactly, once only via the wallet
@@ -195,6 +203,7 @@ public class OneWalletController {
         }
         var out = pendingShape(pending, pendingMessage(pending));
         putNextAction(out, res.body());
+        putEmbed(out, pending, res.body());
         return out;
     }
 
@@ -208,7 +217,7 @@ public class OneWalletController {
         if (merchant != null) pending.setMerchantMinor(merchant);
         var fee = OneWalletClient.minor(body, "fee_charged_to_customer");
         if (fee != null) pending.setFeeMinor(fee);
-        var next = OneWalletClient.nested(body, "next_action");
+        var next = OneWalletClient.nextAction(body);
         if (next != null) {
             var type = OneWalletClient.str(next, "type");
             if (type != null) pending.setNextActionType(type);
@@ -216,7 +225,7 @@ public class OneWalletController {
     }
 
     private void putNextAction(Map<String, Object> out, Map<String, Object> body) {
-        var next = OneWalletClient.nested(body, "next_action");
+        var next = OneWalletClient.nextAction(body);
         if (next != null) {
             var na = new LinkedHashMap<String, Object>();
             na.put("type", OneWalletClient.str(next, "type"));
@@ -224,6 +233,29 @@ public class OneWalletController {
             na.put("ussdFallback", OneWalletClient.str(next, "ussdFallback", "ussd_fallback"));
             out.put("nextAction", na);
         }
+    }
+
+    /**
+     * v281 direct-embed fields for the browser confirm: intentId,
+     * clientSecret, autoPrompt, promptSent, expiresAt (total/fee/
+     * credit already ride baseShape). Never checkoutUrl/url, and
+     * the client secret is never logged anywhere.
+     */
+    private void putEmbed(Map<String, Object> out,
+            OneWalletPendingPayment pending, Map<String, Object> body) {
+        if (pending.getIntentId() != null) out.put("intentId", pending.getIntentId());
+        var secret = OneWalletClient.clientSecret(body);
+        if (secret != null && !secret.isBlank()) out.put("clientSecret", secret);
+        var autoPrompt = OneWalletClient.promptFlag(body, "auto_prompt");
+        out.put("autoPrompt", Boolean.TRUE.equals(autoPrompt));
+        var promptSent = OneWalletClient.promptFlag(body, "prompt_sent");
+        out.put("promptSent", Boolean.TRUE.equals(promptSent));
+        var next = OneWalletClient.nextAction(body);
+        var expiresAt = next == null ? null
+                : OneWalletClient.str(next, "expiresAt", "expires_at");
+        if (expiresAt == null)
+            expiresAt = OneWalletClient.str(body, "expiresAt", "expires_at");
+        if (expiresAt != null) out.put("expiresAt", expiresAt);
     }
 
     private String pendingMessage(OneWalletPendingPayment pending) {
@@ -404,7 +436,12 @@ public class OneWalletController {
         }
         // processing / requires_action / unknown: wait, never re-charge.
         var out = pendingOrExpired(pending);
-        if ("pending".equals(out.get("status"))) putNextAction(out, body);
+        if ("pending".equals(out.get("status"))) {
+            putNextAction(out, body);
+            putEmbed(out, pending, body);
+            var providerStatus = OneWalletClient.str(body, "status");
+            if (providerStatus != null) out.put("providerStatus", providerStatus);
+        }
         return out;
     }
 

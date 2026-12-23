@@ -212,6 +212,52 @@ public class OneWalletClient {
         }
     }
 
+    /** Boolean field (true/false, "true"/"false", 1/0), or null. */
+    public static Boolean bool(Map<String, Object> body, String... names) {
+        var v = field(body, names);
+        if (v == null) return null;
+        if (v instanceof Boolean b) return b;
+        var s = v.toString().trim().toLowerCase();
+        if (s.equals("true") || s.equals("1")) return Boolean.TRUE;
+        if (s.equals("false") || s.equals("0")) return Boolean.FALSE;
+        return null;
+    }
+
+    /** next_action object, top-level or nested under data. */
+    public static Map<String, Object> nextAction(Map<String, Object> body) {
+        var next = nested(body, "next_action");
+        if (next != null) return next;
+        var data = nested(body, "data");
+        return data == null ? null : nested(data, "next_action");
+    }
+
+    /**
+     * v281 direct embed: intent-scoped client secret for
+     * OneWallet.confirm in the browser —
+     * next_action.client_secret, else top-level client_secret.
+     * Scoped to this intent only; callers must never log it.
+     */
+    public static String clientSecret(Map<String, Object> body) {
+        var next = nextAction(body);
+        if (next != null) {
+            var v = str(next, "client_secret", "clientSecret");
+            if (v != null && !v.isBlank()) return v;
+        }
+        return str(body, "client_secret", "clientSecret");
+    }
+
+    /**
+     * v281: prompt_sent / auto_prompt, top-level or inside
+     * next_action (guide §8: instant accounts prompt_sent:true,
+     * next-day accounts auto_prompt:true + embedded next_action).
+     */
+    public static Boolean promptFlag(Map<String, Object> body, String name) {
+        var v = bool(body, name);
+        if (v != null) return v;
+        var next = nextAction(body);
+        return next == null ? null : bool(next, name);
+    }
+
     /** The guide error object {error:{code,message,...}}, or null. */
     public static Map<String, Object> errorOf(Map<String, Object> body) {
         return nested(body, "error");
