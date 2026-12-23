@@ -51,7 +51,12 @@ import java.util.regex.Pattern;
  * clientSecret (next_action.client_secret ?? client_secret),
  * autoPrompt, promptSent, total/fee/credit, expiresAt; the page
  * confirms in place via embed.js OneWallet.confirm (prompt fires,
- * zero redirect, checkout_url fallback NEVER sent or used).
+ * zero redirect).
+ * v282: headless embed (revised guide) — checkout runs in a hidden
+ * background frame, no popup/modal/redirect; page shows inline
+ * status from onStatus. checkoutUrl is handed over ONLY as the
+ * confirm() fallback parameter — never rendered, never opened
+ * (fallback_needed shows Resend/Try again + keeps polling).
  * Fulfilment stays signed webhook + server re-read, never the
  * browser result alone. Client secret is intent-scoped, never
  * logged.
@@ -110,8 +115,14 @@ public class OneWalletController {
             throw ApiException.badRequest("Enter a valid Ghana MoMo number.");
         }
         var creds = requireCreds(user);
+        log.info("[7UP-OW][init] request userId={} amount={} GHS network={} phone=***{} mode={} source={}",
+                user.getId(), amount, network,
+                phone233.substring(phone233.length() - 4),
+                creds.mode(), creds.source());
         var pending = savePending(user, amount, "GHS", "mobile_money", network,
                 phone233, null, creds);
+        log.info("[7UP-OW][init] pending saved reference={} idempotencyKey={}",
+                pending.getReference(), pending.getIdempotencyKey());
         var body = new LinkedHashMap<String, Object>();
         body.put("amount", OneWalletClient.toMinor(amount));
         body.put("currency", "GHS");
@@ -164,7 +175,7 @@ public class OneWalletController {
             res = client.call(HttpMethod.POST, "/payment_intents", body,
                     creds.secretKey(), pending.getIdempotencyKey(), "create-intent");
         } catch (ApiException e) {
-            log.warn("[OneWallet][init] unknown outcome ref='{}' — {}",
+            log.warn("[7UP-OW][init] unknown outcome ref='{}' — {}",
                     pending.getReference(), e.getMessage());
             return pendingShape(pending,
                     "Still confirming your payment. Do not pay again.");
@@ -174,7 +185,7 @@ public class OneWalletController {
             var message = OneWalletClient.errorMessage(res.body());
             if (message == null || message.isBlank())
                 message = "Could not start the payment.";
-            log.warn("[OneWallet][init] HTTP {} code={} ref='{}'",
+            log.warn("[7UP-OW][init] HTTP {} code={} ref='{}'",
                     res.status(), code, pending.getReference());
             markFailed(pending, message);
             var out = failedShape(pending, message);
@@ -188,9 +199,14 @@ public class OneWalletController {
         pending.setProviderStatus(status);
         pending.setUpdatedAt(Instant.now());
         pendingRepo.save(pending);
-        log.info("[OneWallet][init] ref='{}' intent='{}' status={} next={}",
-                pending.getReference(), pending.getIntentId(), status,
-                pending.getNextActionType());
+        log.info("[7UP-OW][init] provider response HTTP {} ref='{}' intent='{}' status={} next_action={} auto_prompt={} prompt_sent={} totalMinor={} feeMinor={} merchantMinor={} checkoutUrlHost={}",
+                res.status(), pending.getReference(), pending.getIntentId(), status,
+                pending.getNextActionType(),
+                OneWalletClient.promptFlag(res.body(), "auto_prompt"),
+                OneWalletClient.promptFlag(res.body(), "prompt_sent"),
+                pending.getTotalMinor(), pending.getFeeMinor(),
+                pending.getMerchantMinor(),
+                hostOf(OneWalletClient.str(res.body(), "checkout_url", "checkoutUrl")));
         if (status != null && status.equalsIgnoreCase("succeeded")) {
             return verifyAndShape(pending, creds);
         }
@@ -236,16 +252,20 @@ public class OneWalletController {
     }
 
     /**
-     * v281 direct-embed fields for the browser confirm: intentId,
-     * clientSecret, autoPrompt, promptSent, expiresAt (total/fee/
-     * credit already ride baseShape). Never checkoutUrl/url, and
-     * the client secret is never logged anywhere.
+     * v282 headless-embed fields for the browser confirm: intentId,
+     * clientSecret, checkoutUrl (fallback parameter for confirm()
+     * only — the page never renders or opens it), autoPrompt,
+     * promptSent, expiresAt (total/fee/credit already ride
+     * baseShape). The client secret is never logged anywhere.
      */
     private void putEmbed(Map<String, Object> out,
             OneWalletPendingPayment pending, Map<String, Object> body) {
         if (pending.getIntentId() != null) out.put("intentId", pending.getIntentId());
         var secret = OneWalletClient.clientSecret(body);
         if (secret != null && !secret.isBlank()) out.put("clientSecret", secret);
+        var checkoutUrl = OneWalletClient.str(body, "checkout_url", "checkoutUrl");
+        if (checkoutUrl != null && !checkoutUrl.isBlank())
+            out.put("checkoutUrl", checkoutUrl);
         var autoPrompt = OneWalletClient.promptFlag(body, "auto_prompt");
         out.put("autoPrompt", Boolean.TRUE.equals(autoPrompt));
         var promptSent = OneWalletClient.promptFlag(body, "prompt_sent");
@@ -256,6 +276,17 @@ public class OneWalletController {
         if (expiresAt == null)
             expiresAt = OneWalletClient.str(body, "expiresAt", "expires_at");
         if (expiresAt != null) out.put("expiresAt", expiresAt);
+    }
+
+    /** Host only for logs — checkout URL itself is never logged. */
+    private static String hostOf(String url) {
+        if (url == null || url.isBlank()) return "(none)";
+        try {
+            var host = java.net.URI.create(url).getHost();
+            return host == null ? "(bad url)" : host;
+        } catch (Exception e) {
+            return "(bad url)";
+        }
     }
 
     private String pendingMessage(OneWalletPendingPayment pending) {
@@ -298,7 +329,7 @@ public class OneWalletController {
                     "/payment_intents/" + pending.getIntentId() + "/authorize",
                     Map.of("otp", otp), creds.secretKey(), null, "authorize");
         } catch (ApiException e) {
-            log.warn("[OneWallet][otp] unknown outcome ref='{}' — {}",
+            log.warn("[7UP-OW][otp] unknown outcome ref='{}' — {}",
                     ref, e.getMessage());
             return ResponseEntity.ok(ApiResponse.ok(
                     pendingShape(pending, "Still confirming your payment. Do not pay again.")));
@@ -359,7 +390,7 @@ public class OneWalletController {
         var creds = gatewayService.oneWalletCredentialsForUserId(pending.getUserId());
         if (!creds.usable()) return creds;
         if (pending.getMode() != null && !pending.getMode().equals(creds.mode())) {
-            log.warn("[OneWallet] mode changed for ref='{}' ({} -> {}) — not verifying",
+            log.warn("[7UP-OW] mode changed for ref='{}' ({} -> {}) — not verifying",
                     pending.getReference(), pending.getMode(), creds.mode());
             return new OneWalletCredentials(null, null, "none");
         }
@@ -384,13 +415,13 @@ public class OneWalletController {
             res = client.call(HttpMethod.GET, "/payment_intents/" + pending.getIntentId(),
                     null, creds.secretKey(), null, "get-intent");
         } catch (ApiException e) {
-            log.warn("[OneWallet][verify] unreachable ref='{}' — {}",
+            log.warn("[7UP-OW][verify] unreachable ref='{}' — {}",
                     pending.getReference(), e.getMessage());
             return pendingOrExpired(pending);
         }
         if (res.status() < 200 || res.status() >= 300) {
             var message = OneWalletClient.errorMessage(res.body());
-            log.warn("[OneWallet][verify] HTTP {} ref='{}' detail='{}'",
+            log.warn("[7UP-OW][verify] HTTP {} ref='{}' detail='{}'",
                     res.status(), pending.getReference(), message);
             return pendingOrExpired(pending);
         }
@@ -404,8 +435,10 @@ public class OneWalletController {
         pending.setProviderStatus(status);
         pending.setUpdatedAt(Instant.now());
         pendingRepo.save(pending);
-        log.info("[OneWallet][verify] ref='{}' intent status={}",
-                pending.getReference(), status);
+        log.info("[7UP-OW][verify] status re-read ref='{}' intent='{}' providerStatus={} next_action={} merchantMinor={}",
+                pending.getReference(), pending.getIntentId(), status,
+                pending.getNextActionType(),
+                OneWalletClient.minor(body, "merchant_amount"));
 
         if (status != null && status.equalsIgnoreCase("succeeded")) {
             var reference = OneWalletClient.str(body, "reference");
@@ -418,7 +451,7 @@ public class OneWalletController {
                     || merchantMinor <= 0 || merchantMinor > requestedMinor) {
                 var reason = "Confirmed amount differs for this deposit"
                         + " — not credited. Contact support.";
-                log.error("[OneWallet][credit] MISMATCH ref='{}' reference={} currency={} merchantMinor={} requestedMinor={} — NOT crediting",
+                log.error("[7UP-OW][credit] MISMATCH ref='{}' reference={} currency={} merchantMinor={} requestedMinor={} — NOT crediting",
                         pending.getReference(), reference, currency, merchantMinor, requestedMinor);
                 markFailed(pending, reason);
                 return failedShape(pending, reason);
@@ -496,12 +529,12 @@ public class OneWalletController {
         pending.setCreditedAt(Instant.now());
         pending.setUpdatedAt(Instant.now());
         pendingRepo.save(pending);
-        log.info("[OneWallet][credit] CREDITED ref='{}' amount={} {} mode={}",
+        log.info("[7UP-OW][credit] CREDITED ref='{}' amount={} {} mode={}",
                 pending.getReference(), creditAmount, pending.getCurrency(), pending.getMode());
         try {
             referralService.attributeCommission(pending.getUserId(), creditAmount);
         } catch (Exception e) {
-            log.error("[OneWallet] referral commission failed ref='{}': {}",
+            log.error("[7UP-OW] referral commission failed ref='{}': {}",
                     pending.getReference(), e.getMessage(), e);
         }
         return successShape(pending, true, creditAmount);
@@ -532,11 +565,13 @@ public class OneWalletController {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad timestamp");
         }
         if (Math.abs(Instant.now().getEpochSecond() - ts) > 300) {
-            log.warn("[OneWallet][webhook] STALE event='{}' type={}", eventId, eventType);
+            log.warn("[7UP-OW][webhook] STALE event='{}' type={}", eventId, eventType);
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("stale");
         }
+        log.info("[7UP-OW][webhook] received event='{}' type={} timestamp={}",
+                eventId, eventType, timestamp);
         if (!client.webhookSignatureValid(signature, timestamp, eventId, rawBody)) {
-            log.warn("[OneWallet][webhook] BAD SIGNATURE event='{}' type={} — rejected",
+            log.warn("[7UP-OW][webhook] BAD SIGNATURE event='{}' type={} — rejected",
                     eventId, eventType);
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad signature");
         }
@@ -550,20 +585,22 @@ public class OneWalletController {
             // Unique event id raced us — treat as the duplicate it is.
             return ResponseEntity.ok("duplicate");
         }
+        log.info("[7UP-OW][webhook] signature VERIFIED event='{}' type={}",
+                eventId, eventType);
         var payload = client.parseQuiet(rawBody);
         var type = eventType != null ? eventType
                 : OneWalletClient.str(payload, "type", "event_type");
-        log.info("[OneWallet][webhook] event='{}' type={}", eventId, type);
+        log.info("[7UP-OW][webhook] event='{}' type={}", eventId, type);
         try {
             if (type != null && type.startsWith("payout.")) {
                 // Deposit only — payout events are acknowledged, never acted on.
-                log.info("[OneWallet][webhook] payout event ignored type={}", type);
+                log.info("[7UP-OW][webhook] payout event ignored type={}", type);
             } else {
                 refreshIntentFromWebhook(payload);
             }
         } catch (Exception e) {
             // Event is recorded; reconciliation re-queries anyway.
-            log.warn("[OneWallet][webhook] re-query failed event='{}': {}",
+            log.warn("[7UP-OW][webhook] re-query failed event='{}': {}",
                     eventId, e.getMessage());
         }
         return ResponseEntity.ok("ok");
@@ -580,7 +617,7 @@ public class OneWalletController {
         if (pending == null && reference != null)
             pending = pendingRepo.findByReference(reference).orElse(null);
         if (pending == null) {
-            log.warn("[OneWallet][webhook] unknown intent='{}' reference='{}' — no credit",
+            log.warn("[7UP-OW][webhook] unknown intent='{}' reference='{}' — no credit",
                     intentId, reference);
             return;
         }
@@ -593,7 +630,7 @@ public class OneWalletController {
             return;
         var creds = credentialsForPending(pending);
         if (!creds.usable()) {
-            log.error("[OneWallet][webhook] no usable key ref='{}'", pending.getReference());
+            log.error("[7UP-OW][webhook] no usable key ref='{}'", pending.getReference());
             return;
         }
         verifyAndShape(pending, creds);
@@ -636,7 +673,7 @@ public class OneWalletController {
                     pendingRepo.save(pending);
                 }
             } catch (Exception e) {
-                log.warn("[OneWallet][reconcile] ref='{}' failed: {}",
+                log.warn("[7UP-OW][reconcile] ref='{}' failed: {}",
                         pending.getReference(), e.getMessage());
                 try {
                     pending.setUpdatedAt(Instant.now());
@@ -644,7 +681,7 @@ public class OneWalletController {
                 } catch (Exception ignored) { }
             }
         }
-        if (checked > 0) log.info("[OneWallet][reconcile] checked {} pending order(s)", checked);
+        if (checked > 0) log.info("[7UP-OW][reconcile] checked {} pending order(s)", checked);
     }
 
     // ═══════════════════════════════════════════════════════════════════
