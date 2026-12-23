@@ -125,13 +125,13 @@ public class OneWalletClient {
                     .timeout(TIMEOUT)
                     .block();
             if (result == null) throw ApiException.internal("Deposits are currently unavailable");
-            log.info("[OneWallet][{}] {} {} -> HTTP {}", tag, method, path, result.status());
+            log.info("[7UP-OW][{}] {} {} -> HTTP {}", tag, method, path, result.status());
             return result;
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
             var reason = upstreamReason(e);
-            log.error("[OneWallet][{}] call failed: {}", tag, reason, e);
+            log.error("[7UP-OW][{}] call failed: {}", tag, reason, e);
             throw new ApiException(reason, HttpStatus.BAD_GATEWAY);
         }
     }
@@ -275,7 +275,10 @@ public class OneWalletClient {
             var msg = str(err, "message");
             if (msg != null && !msg.isBlank()) return msg;
         }
-        return str(body, "message");
+        var msg = str(body, "message");
+        if (msg != null && !msg.isBlank()) return msg;
+        // Re-queried failed intent carries failure_reason (guide §10).
+        return str(body, "failure_reason", "failureReason");
     }
 
     /** Extra guide error field (retry_after_seconds, next_opens_at...). */
@@ -364,10 +367,10 @@ public class OneWalletClient {
 
     /**
      * Fetches the well-known webhook keys document and caches every
-     * kid. Accepts the JWK shape {keys:[{kid,kty:OKP,crv:Ed25519,
-     * x:<base64url raw key>}]} and a plain {kid: <base64url>} map —
-     * the guide names the document and kid matching, not the exact
-     * JSON shape, so both evidenced shapes are read, nothing else.
+     * kid. Guide §12 shape: {keys:[{kid, algorithm:"ed25519",
+     * public_key:"-----BEGIN PUBLIC KEY-----..."}]} — retired keys
+     * stay published during rotation, so every listed key is cached
+     * and matched by kid. JWK x / plain-map shapes also read.
      */
     public void refreshWebhookKeys() {
         try {
@@ -378,10 +381,10 @@ public class OneWalletClient {
             var found = parseWebhookKeys(parseQuiet(raw));
             if (!found.isEmpty()) {
                 webhookKeys.putAll(found);
-                log.info("[OneWallet][webhook] cached {} webhook key(s)", found.size());
+                log.info("[7UP-OW][webhook] cached {} webhook key(s)", found.size());
             }
         } catch (Exception e) {
-            log.warn("[OneWallet][webhook] could not fetch webhook keys: {}", e.getMessage());
+            log.warn("[7UP-OW][webhook] could not fetch webhook keys: {}", e.getMessage());
         }
     }
 
@@ -415,16 +418,25 @@ public class OneWalletClient {
 
     private static byte[] decodeRawKey(String v) {
         if (v == null || v.isBlank()) return null;
-        try {
-            var raw = Base64.getUrlDecoder().decode(v.trim());
-            return raw.length == 32 ? raw : null;
-        } catch (Exception e) {
+        // Guide §12: public_key is a PEM ("-----BEGIN PUBLIC KEY-----"
+        // SPKI). Strip armour/whitespace, decode, and take the raw
+        // 32-byte Ed25519 key (last 32 bytes of the 44-byte SPKI).
+        var cleaned = v.replaceAll("-----[^-]+-----", "")
+                .replaceAll("\\s", "").trim();
+        for (var decoder : new Base64.Decoder[]{
+                Base64.getUrlDecoder(), Base64.getDecoder()}) {
             try {
-                var raw = Base64.getDecoder().decode(v.trim());
-                return raw.length == 32 ? raw : null;
-            } catch (Exception e2) {
-                return null;
+                var raw = decoder.decode(cleaned);
+                if (raw.length == 32) return raw;
+                if (raw.length > 32) {
+                    var tail = new byte[32];
+                    System.arraycopy(raw, raw.length - 32, tail, 0, 32);
+                    return tail;
+                }
+            } catch (Exception ignored) {
+                // try the next decoder
             }
         }
+        return null;
     }
 }
