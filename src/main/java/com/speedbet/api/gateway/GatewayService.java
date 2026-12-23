@@ -70,7 +70,7 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
     public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "PAYAZA", "ONEWALLET");
-    public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE", "ONEWALLET");
+    public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
     // number — MTN, Telecel, AirtelTigo, G-Money. Stored uppercase; the
@@ -152,7 +152,7 @@ public class GatewayService {
     private String requireNg(String ng) {
         if (ng == null || ng.isBlank()) throw ApiException.badRequest("A Nigeria gateway is required.");
         var v = ng.trim().toUpperCase();
-        if (!ALLOWED_NG.contains(v)) throw ApiException.badRequest("Nigeria gateway must be one of: GMP, KORAPAY, MANUAL, FLUTTERWAVE, ONEWALLET.");
+        if (!ALLOWED_NG.contains(v)) throw ApiException.badRequest("Nigeria gateway must be one of: GMP, KORAPAY, MANUAL, FLUTTERWAVE.");
         return v;
     }
 
@@ -372,7 +372,7 @@ public class GatewayService {
         // platform default instead of returning a dead choice. The stored
         // row is left untouched; the SA's next toggle overwrites it.
         String ng = setting == null ? platformDefaultNg() : setting.getNgGateway();
-        if (!ALLOWED_NG.contains(ng)) ng = platformDefaultNg();
+        if (!ALLOWED_NG.contains(ng)) ng = healNg(setting);
         out.put("ngGateway", ng);
         out.put("ngGatewayLive", ngGatewayLiveFor(user, ng));
         out.put("ngGatewayNotLiveReason", ngGatewayNotLiveReason(user, ng));
@@ -448,7 +448,7 @@ public class GatewayService {
             }
             if ("ONEWALLET".equals(gh)) {
                 if (!oneWalletCredentialsFor(user).usable())
-                    return "No One Wallet key is saved for this branch. Ask your super admin to save it in Gateways.";
+                    return "Deposits are not live yet.";
                 return null;
             }
             return null;
@@ -457,25 +457,20 @@ public class GatewayService {
         }
     }
 
-    /** v279: Nigeria live check — only One Wallet is key-gated here. */
-    public boolean ngGatewayLiveFor(User user, String ng) {
-        try {
-            if ("ONEWALLET".equals(ng)) return oneWalletCredentialsFor(user).usable();
-            return true;
-        } catch (Exception e) {
-            return true;
-        }
+    /** v280: Nigeria One Wallet removed (checkout-only) — a saved
+     *  ONEWALLET selection heals to manual bank when details are set,
+     *  else the platform default. No SQL; stored row untouched. */
+    public String healNg(BranchGatewaySetting setting) {
+        if (setting != null && ngManualBankRow(setting) != null) return "MANUAL";
+        return platformDefaultNg();
     }
 
-    /** Plain not-live reason for the Nigeria deposit page. */
+    public boolean ngGatewayLiveFor(User user, String ng) {
+        return true;
+    }
+
     public String ngGatewayNotLiveReason(User user, String ng) {
-        try {
-            if ("ONEWALLET".equals(ng) && !oneWalletCredentialsFor(user).usable())
-                return "No One Wallet key is saved for this branch. Ask your super admin to save it in Gateways.";
-            return null;
-        } catch (Exception e) {
-            return null;
-        }
+        return null;
     }
 
     // ─── Platform default gateways (v216, site-owner set) ──────────────
@@ -542,7 +537,7 @@ public class GatewayService {
         var row = new LinkedHashMap<String, Object>();
         row.put("superAdminId", s.getSuperAdminId().toString());
         row.put("ghGateway", s.getGhGateway());
-        row.put("ngGateway", s.getNgGateway());
+        row.put("ngGateway", ALLOWED_NG.contains(s.getNgGateway()) ? s.getNgGateway() : healNg(s));
         row.put("withdrawalGate", withdrawalGateOf(s));
         row.put("ngManualBank", ngManualBankRow(s));
         row.put("ghManualMomo", ghManualMomoRow(s));
@@ -2357,8 +2352,8 @@ public class GatewayService {
         }
         if (ng != null && !ng.isBlank()) {
             ngV = ng.trim().toUpperCase();
-            if (!"MANUAL".equals(ngV) && !"FLUTTERWAVE".equals(ngV) && !"ONEWALLET".equals(ngV)) {
-                throw ApiException.badRequest("Nigeria gateway is manual bank transfer, Flutterwave or One Wallet.");
+            if (!"MANUAL".equals(ngV) && !"FLUTTERWAVE".equals(ngV)) {
+                throw ApiException.badRequest("Nigeria gateway is manual bank transfer or Flutterwave.");
             }
         }
         if (ghV == null && ngV == null) {
