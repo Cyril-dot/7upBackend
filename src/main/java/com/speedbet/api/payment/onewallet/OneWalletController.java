@@ -43,10 +43,11 @@ import java.util.regex.Pattern;
  * merchant_amount = exact wallet credit, fee_charged_to_customer);
  * the customer total shown comes from the response, never a
  * promise. next_action branches: await_prompt (wait + countdown +
- * ussdFallback), submit_otp (POST .../authorize {otp}),
- * embedded/modal/redirect (checkout_url). Nigeria: method
- * bank_transfer|card, currency NGN, customer email, redirect to
- * checkout_url, return to #/wallet. Credit ONLY on a re-queried
+ * ussdFallback), submit_otp (POST .../authorize {otp}).
+ * v280: confirmation in background only — checkout is never opened
+ * (embedded/modal/redirect next_action types poll like the rest);
+ * Nigeria One Wallet removed (checkout-only in the guide).
+ * Credit ONLY on a re-queried
  * intent with status succeeded + our reference + currency +
  * merchant_amount (credited exactly, once only via the wallet
  * providerRef guard). Single Ghana payment max GH₵5,000; one live
@@ -88,7 +89,7 @@ public class OneWalletController {
         var amount = extractValidAmount(user, req, true);
         if (amount.compareTo(GH_MAX) > 0) {
             throw ApiException.badRequest(
-                    "One Wallet Ghana payments are at most GH₵ 5,000 at a time.");
+                    "At most GH₵ 5,000 at a time.");
         }
         var network = req.get("network") == null ? ""
                 : req.get("network").toString().trim().toUpperCase();
@@ -114,44 +115,11 @@ public class OneWalletController {
         return ResponseEntity.ok(ApiResponse.ok(createIntent(pending, creds, body)));
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    // Nigeria init — POST /api/wallet/deposit/onewallet/init-ng
-    // {amount, email, method bank_transfer|card}
-    // ═══════════════════════════════════════════════════════════════════
-    @PostMapping("/api/wallet/deposit/onewallet/init-ng")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> initNg(
-            @AuthenticationPrincipal User user,
-            @RequestBody Map<String, Object> req) {
-        gatewayService.requireDepositsEnabled(user);
-        var amount = extractValidAmount(user, req, false);
-        var method = req.get("method") == null ? "bank_transfer"
-                : req.get("method").toString().trim().toLowerCase();
-        if (!method.equals("bank_transfer") && !method.equals("card")) {
-            throw ApiException.badRequest("Choose bank transfer or card.");
-        }
-        var email = req.get("email") == null ? user.getEmail()
-                : req.get("email").toString().trim();
-        if (email == null || email.isBlank() || !email.contains("@")) {
-            throw ApiException.badRequest("Enter a valid email address.");
-        }
-        if (email.length() > 200) email = email.substring(0, 200);
-        var creds = requireCreds(user);
-        var pending = savePending(user, amount, "NGN", method, null, null, email, creds);
-        var body = new LinkedHashMap<String, Object>();
-        body.put("amount", OneWalletClient.toMinor(amount));
-        body.put("currency", "NGN");
-        body.put("method", method);
-        body.put("customer", Map.of("email", email));
-        body.put("reference", pending.getReference());
-        body.put("return_url", OneWalletClient.RETURN_URL);
-        return ResponseEntity.ok(ApiResponse.ok(createIntent(pending, creds, body)));
-    }
-
     private OneWalletCredentials requireCreds(User user) {
         var creds = gatewayService.oneWalletCredentialsFor(user);
         if (!creds.usable()) {
             throw ApiException.badRequest(
-                    "One Wallet is not set up for this branch yet — save the One Wallet key in the Gateways tab.");
+                    "Deposits are not live yet.");
         }
         return creds;
     }
@@ -197,7 +165,7 @@ public class OneWalletController {
             var code = OneWalletClient.errorCode(res.body());
             var message = OneWalletClient.errorMessage(res.body());
             if (message == null || message.isBlank())
-                message = "One Wallet could not start the payment.";
+                message = "Could not start the payment.";
             log.warn("[OneWallet][init] HTTP {} code={} ref='{}'",
                     res.status(), code, pending.getReference());
             markFailed(pending, message);
@@ -221,7 +189,7 @@ public class OneWalletController {
         if (isFailedStatus(status)) {
             var message = OneWalletClient.errorMessage(res.body());
             if (message == null || message.isBlank())
-                message = "Payment failed or was cancelled. No money left your account.";
+                message = "Payment failed or was cancelled.";
             markFailed(pending, message);
             return failedShape(pending, message);
         }
@@ -254,20 +222,14 @@ public class OneWalletController {
             na.put("type", OneWalletClient.str(next, "type"));
             na.put("expiresAt", OneWalletClient.str(next, "expiresAt", "expires_at"));
             na.put("ussdFallback", OneWalletClient.str(next, "ussdFallback", "ussd_fallback"));
-            na.put("url", OneWalletClient.str(next, "url"));
             out.put("nextAction", na);
         }
-        var checkout = OneWalletClient.str(body, "checkout_url");
-        if (checkout == null && next != null) checkout = OneWalletClient.str(next, "url");
-        if (checkout != null) out.put("checkoutUrl", checkout);
     }
 
     private String pendingMessage(OneWalletPendingPayment pending) {
         var type = pending.getNextActionType();
         if ("submit_otp".equals(type)) return "Enter the code sent to your phone.";
-        if ("await_prompt".equals(type))
-            return "Approve the prompt on your phone. This page checks automatically — do not pay again.";
-        return "Finish payment on the One Wallet page. This page checks automatically — do not pay again.";
+        return "Approve the prompt on your phone.";
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -422,7 +384,7 @@ public class OneWalletController {
             boolean curOk = currency == null || currency.equalsIgnoreCase(pending.getCurrency());
             if (!refOk || !curOk || merchantMinor == null
                     || merchantMinor <= 0 || merchantMinor > requestedMinor) {
-                var reason = "One Wallet confirmed a different amount for this deposit"
+                var reason = "Confirmed amount differs for this deposit"
                         + " — not credited. Contact support.";
                 log.error("[OneWallet][credit] MISMATCH ref='{}' reference={} currency={} merchantMinor={} requestedMinor={} — NOT crediting",
                         pending.getReference(), reference, currency, merchantMinor, requestedMinor);
@@ -436,7 +398,7 @@ public class OneWalletController {
         if (isFailedStatus(status)) {
             var message = OneWalletClient.errorMessage(body);
             if (message == null || message.isBlank())
-                message = "Payment failed or was cancelled. No money left your account.";
+                message = "Payment failed or was cancelled.";
             markFailed(pending, message);
             return failedShape(pending, message);
         }

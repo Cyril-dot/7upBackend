@@ -124,7 +124,7 @@ public class OneWalletClient {
                                     parseQuiet(raw), raw)))
                     .timeout(TIMEOUT)
                     .block();
-            if (result == null) throw ApiException.internal("One Wallet is currently unavailable");
+            if (result == null) throw ApiException.internal("Deposits are currently unavailable");
             log.info("[OneWallet][{}] {} {} -> HTTP {}", tag, method, path, result.status());
             return result;
         } catch (ApiException e) {
@@ -140,16 +140,16 @@ public class OneWalletClient {
         Throwable t = e;
         while (t != null) {
             if (t instanceof java.net.UnknownHostException)
-                return "Could not reach One Wallet — could not resolve www.onenwallet.com";
+                return "Could not reach the payment service";
             if (t instanceof ConnectException)
-                return "Could not reach One Wallet — connection refused";
+                return "Could not reach the payment service";
             if (t instanceof SocketTimeoutException || t instanceof TimeoutException)
-                return "One Wallet did not answer in time";
+                return "Payment service did not answer in time";
             if (t instanceof SSLException)
-                return "Could not reach One Wallet — secure connection failed";
+                return "Could not reach the payment service";
             t = t.getCause();
         }
-        return "One Wallet is currently unavailable";
+        return "Deposits are currently unavailable";
     }
 
     @SuppressWarnings("unchecked")
