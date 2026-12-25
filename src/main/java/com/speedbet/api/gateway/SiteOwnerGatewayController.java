@@ -115,7 +115,7 @@ public class SiteOwnerGatewayController {
         out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
         out.put("veloraKeys", gatewayService.platformVeloraKeyStatus());
         out.put("megaPayKeys", gatewayService.platformMegaPayKeyStatus());
-        out.put("payazaKeys", gatewayService.platformPayazaKeyStatus());
+        out.put("paystackKeys", gatewayService.platformPaystackKeyStatus());
         out.put("oneWalletKeys", gatewayService.platformOneWalletKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
@@ -212,24 +212,22 @@ public class SiteOwnerGatewayController {
     }
 
     /**
-     * Site-owner write of the PLATFORM Payaza bundle (v276): public
-     * key, secret key and tenant. Blank secret fields keep the saved
-     * value; clear=true removes the row. Ghana network codes are
-     * hardcoded (v277) — any pin/code fields sent by an older
-     * frontend are ignored.
+     * Site-owner write of the PLATFORM Paystack bundle (v283): secret
+     * key (required) + optional webhook signing secret. Blank fields
+     * keep the saved value; clear=true removes the row.
      */
-    @PutMapping("/platform-keys/payaza")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformPayazaKey(
+    @PutMapping("/platform-keys/paystack")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformPaystackKey(
             @AuthenticationPrincipal User owner,
             @RequestBody Map<String, Object> req) {
         boolean clear = Boolean.TRUE.equals(req.get("clear"));
         java.util.function.Function<String, String> str = k ->
                 req.get(k) == null ? null : req.get(k).toString();
         return ResponseEntity.ok(ApiResponse.ok(
-                gatewayService.setPlatformPayazaKey(owner, str.apply("publicKey"),
-                        str.apply("secretKey"), str.apply("tenant"), clear),
-                clear ? "Platform Payaza credentials removed."
-                        : "Platform Payaza credentials saved."));
+                gatewayService.setPlatformPaystackKey(owner, str.apply("secretKey"),
+                        str.apply("webhookSecret"), clear),
+                clear ? "Platform Paystack credentials removed."
+                        : "Platform Paystack credentials saved."));
     }
 
     /**
