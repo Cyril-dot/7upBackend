@@ -54,8 +54,8 @@ public class SuperAdminGatewayController {
         out.put("duoSendKeys", gatewayService.duoSendKeyStatus(actor.getId()));
         out.put("veloraKeys", gatewayService.veloraKeyStatus(actor.getId()));
         out.put("megaPayKeys", gatewayService.megaPayKeyStatus(actor.getId()));
-        out.put("payazaKeys", gatewayService.payazaKeyStatus(actor.getId()));
-        out.put("payazaPlatformKeys", gatewayService.platformPayazaKeyStatus());
+        out.put("paystackKeys", gatewayService.paystackKeyStatus(actor.getId()));
+        out.put("paystackPlatformKeys", gatewayService.platformPaystackKeyStatus());
         out.put("oneWalletKeys", gatewayService.oneWalletKeyStatus(actor.getId()));
         out.put("oneWalletPlatformKeys", gatewayService.platformOneWalletKeyStatus());
         out.put("megaPayPlatformKeys", gatewayService.platformMegaPayKeyStatus());
@@ -208,25 +208,24 @@ public class SuperAdminGatewayController {
     }
 
     /**
-     * Direct set of the branch's OWN Payaza bundle (v276): public key,
-     * secret key and tenant test|live. Blank secret fields keep the
-     * saved value; clear=true wipes back to platform. Ghana network
-     * codes are hardcoded (v277) — any pin/code fields sent by an
-     * older frontend are ignored.
+     * Direct set of the branch's OWN Paystack bundle (v283): secret
+     * key (required) + optional webhook signing secret. Blank fields
+     * keep the saved value; clear=true wipes back to platform.
+     * Stored encrypted, never returned.
      */
-    @PutMapping("/payaza-keys")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> setPayazaKeys(
+    @PutMapping("/paystack-keys")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPaystackKeys(
             @AuthenticationPrincipal User actor,
             @RequestBody Map<String, Object> req) {
         requireSuperAdmin(actor);
         boolean clear = Boolean.TRUE.equals(req.get("clear"));
         java.util.function.Function<String, String> str = k ->
                 req.get(k) == null ? null : req.get(k).toString();
-        var saved = gatewayService.setPayazaKeys(actor, str.apply("publicKey"),
-                str.apply("secretKey"), str.apply("tenant"), clear);
+        var saved = gatewayService.setPaystackKeys(actor, str.apply("secretKey"),
+                str.apply("webhookSecret"), clear);
         return ResponseEntity.ok(ApiResponse.ok(saved,
-                clear ? "Your own Payaza credentials were removed. Ghana deposits on your branch now use the platform credentials."
-                        : "Your own Payaza credentials were saved."));
+                clear ? "Your own Paystack credentials were removed. Ghana deposits on your branch now use the platform credentials."
+                        : "Your own Paystack credentials were saved."));
     }
 
     /**

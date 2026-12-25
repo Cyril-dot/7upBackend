@@ -69,7 +69,7 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "PAYAZA", "ONEWALLET");
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "PAYSTACK", "ONEWALLET");
     public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
@@ -145,7 +145,7 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYAZA, ONEWALLET.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYSTACK, ONEWALLET.");
         return v;
     }
 
@@ -361,8 +361,7 @@ public class GatewayService {
         // v215: a stored gateway that is no longer allowed (e.g. RUSHPAY,
         // removed) falls back to the platform default instead of returning
         // a dead gateway the frontend cannot render.
-        String gh = setting == null ? platformDefaultGh() : setting.getGhGateway();
-        if (!ALLOWED_GH.contains(gh)) gh = platformDefaultGh();
+        String gh = setting == null ? platformDefaultGh() : healGh(setting);
         out.put("ghGateway", gh);
         // v271: can the selected gateway actually start a deposit?
         out.put("ghGatewayLive", ghGatewayLiveFor(user, gh));
@@ -414,10 +413,8 @@ public class GatewayService {
                             || (platformVeloraSecretKey().isPresent()
                                 && platformVeloraDomain().isPresent())
                             || (present(envVeloraSecretKey) && present(envVeloraDomain));
-                case "PAYAZA": {
-                    var pc = payazaCredentialsFor(user);
-                    return pc.usable();
-                }
+                case "PAYSTACK":
+                    return paystackCredentialsFor(user).usable();
                 case "ONEWALLET":
                     return oneWalletCredentialsFor(user).usable();
                 case "MEGAPAY":
@@ -438,12 +435,13 @@ public class GatewayService {
         }
     }
 
-    /** Plain not-live reason for the deposit page (Payaza / One Wallet keys). */
+    /** Plain not-live reason for the deposit page — no gateway label
+     *  user-side (Paystack / One Wallet keys). */
     public String ghGatewayNotLiveReason(User user, String gh) {
         try {
-            if ("PAYAZA".equals(gh)) {
-                var pc = payazaCredentialsFor(user);
-                if (!pc.usable()) return "No Payaza keys are saved for this branch. Ask your super admin to save them in Gateways.";
+            if ("PAYSTACK".equals(gh)) {
+                if (!paystackCredentialsFor(user).usable())
+                    return "Deposits are not live yet.";
                 return null;
             }
             if ("ONEWALLET".equals(gh)) {
@@ -460,6 +458,16 @@ public class GatewayService {
     /** v280: Nigeria One Wallet removed (checkout-only) — a saved
      *  ONEWALLET selection heals to manual bank when details are set,
      *  else the platform default. No SQL; stored row untouched. */
+    /** v283: a saved Ghana selection that is no longer allowed (the
+     *  removed gateway) heals to the platform default (AKWAPAY unless
+     *  the owner set another) — mirror of healNg. No SQL; the stored
+     *  row is left untouched and the SA's next toggle overwrites it. */
+    public String healGh(BranchGatewaySetting setting) {
+        if (setting != null && ALLOWED_GH.contains(setting.getGhGateway()))
+            return setting.getGhGateway();
+        return platformDefaultGh();
+    }
+
     public String healNg(BranchGatewaySetting setting) {
         if (setting != null && ngManualBankRow(setting) != null) return "MANUAL";
         return platformDefaultNg();
@@ -536,7 +544,7 @@ public class GatewayService {
     public Map<String, Object> settingRow(BranchGatewaySetting s) {
         var row = new LinkedHashMap<String, Object>();
         row.put("superAdminId", s.getSuperAdminId().toString());
-        row.put("ghGateway", s.getGhGateway());
+        row.put("ghGateway", healGh(s));
         row.put("ngGateway", ALLOWED_NG.contains(s.getNgGateway()) ? s.getNgGateway() : healNg(s));
         row.put("withdrawalGate", withdrawalGateOf(s));
         row.put("ngManualBank", ngManualBankRow(s));
@@ -1798,19 +1806,22 @@ public class GatewayService {
         return out;
     }
 
-    // ─── Payaza credentials (v276; checkout since v278) ────────────────
-    // Branch bundle (SA-set) else platform bundle (owner-set). No env
-    // fallback: the guide's keys are panel-set, and inventing env names
-    // would add an undocumented path. Public+secret are both-or-neither
-    // for a bundle to count; tenant falls back branch -> platform.
-    // v278 checkout needs no network codes. Values are encrypted at rest;
-    // status is masked only.
+    // ─── Paystack credentials (v283) ───────────────────────────────────
+    // Ghana MoMo direct push. One secret key (sk_test_.../sk_live_...)
+    // is required; the webhook signing secret (whsec_...) is optional
+    // (x-paystack-signature verifies with the secret key itself).
+    // Branch bundle (SA-set) else platform bundle (owner-set) — the
+    // bundle stays coherent: a branch secret never mixes with the
+    // platform webhook secret. No env fallback for the gateway rail:
+    // keys are panel-set. Encrypted at rest; status masked only.
 
-    public record PayazaCredentials(String publicKey, String secretKey,
-            String tenant, String source) {
+    public record PaystackCredentials(String secretKey, String webhookSecret,
+            String source) {
         public boolean usable() {
-            return publicKey != null && !publicKey.isBlank()
-                    && secretKey != null && !secretKey.isBlank();
+            return secretKey != null && !secretKey.isBlank();
+        }
+        public String mode() {
+            return paystackMode(secretKey);
         }
     }
 
@@ -1834,173 +1845,186 @@ public class GatewayService {
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
-            throw ApiException.badRequest("Could not store the Payaza credential.");
+            throw ApiException.badRequest("Could not store the credential.");
         }
     }
 
-    private static String requirePayazaTenant(String raw) {
-        if (raw == null || raw.isBlank()) return null;
-        var v = raw.trim().toLowerCase();
-        if (!v.equals("test") && !v.equals("live")) {
-            throw ApiException.badRequest("Payaza tenant must be test or live.");
+    /** test | live from the sk_test_ / sk_live_ prefix, else null. */
+    public static String paystackMode(String secretKey) {
+        if (secretKey == null) return null;
+        var v = secretKey.trim();
+        if (v.startsWith("sk_test_") && v.length() > 8) return "test";
+        if (v.startsWith("sk_live_") && v.length() > 8) return "live";
+        return null;
+    }
+
+    private static String requirePaystackSecret(String raw) {
+        var v = raw == null ? "" : raw.trim();
+        if (paystackMode(v) == null) {
+            throw ApiException.badRequest(
+                    "Paystack secret key must start with sk_test_ or sk_live_ — paste the secret key from Paystack.");
         }
         return v;
     }
 
-    /** Masked branch Payaza status — set/unset + last4 only. */
-    public Map<String, Object> payazaKeyStatus(UUID saId) {
-        var s = settingRepo.findBySuperAdminId(saId).orElse(null);
-        boolean pub = s != null && present(s.getGhPayazaPublicKey());
-        boolean sec = s != null && present(s.getGhPayazaSecretKey());
+    /** Optional webhook signing secret; blank = leave as-is. */
+    private static String optPaystackWebhookSecret(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        var v = raw.trim();
+        if (!v.startsWith("whsec_") || v.length() <= 6) {
+            throw ApiException.badRequest(
+                    "Paystack webhook secret must start with whsec_ — paste it from the Paystack webhook settings, or leave it blank.");
+        }
+        return v;
+    }
+
+    /** Masked branch Paystack status — set/unset + last4 + source only. */
+    public Map<String, Object> paystackKeyStatus(UUID saId) {
+        var s = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
+        boolean sec = s != null && present(s.getGhPaystackSecretKey());
+        boolean wh = s != null && present(s.getGhPaystackWebhookSecret());
         var out = new LinkedHashMap<String, Object>();
-        out.put("publicKeySet", pub);
-        out.put("publicKeyLast4", pub ? s.getGhPayazaPublicKeyLast4() : null);
         out.put("secretKeySet", sec);
-        out.put("secretKeyLast4", sec ? s.getGhPayazaSecretKeyLast4() : null);
-        out.put("tenant", s != null && present(s.getGhPayazaTenant()) ? s.getGhPayazaTenant() : "live");
+        out.put("secretKeyLast4", sec ? s.getGhPaystackSecretKeyLast4() : null);
+        out.put("webhookSecretSet", wh);
+        out.put("webhookSecretLast4", wh ? s.getGhPaystackWebhookSecretLast4() : null);
+        out.put("source", sec ? "branch"
+                : (platformPaystackCredentials().usable() ? "platform" : "none"));
+        out.put("usable", sec);
         return out;
     }
 
-    /** Masked platform Payaza status — set/unset + last4 only. */
-    public Map<String, Object> platformPayazaKeyStatus() {
-        var row = platformKeyRepo.findById("PAYAZA").orElse(null);
-        boolean pub = row != null && present(row.getPayazaPublicKey());
+    /** Masked platform Paystack status — set/unset + last4 + source only. */
+    public Map<String, Object> platformPaystackKeyStatus() {
+        var row = platformKeyRepo.findById("PAYSTACK").orElse(null);
         boolean sec = row != null && present(row.getEncryptedSecretKey());
+        boolean wh = row != null && present(row.getEncryptedWebhookSecret());
         var out = new LinkedHashMap<String, Object>();
-        out.put("publicKeySet", pub);
-        out.put("publicKeyLast4", pub ? row.getPayazaPublicKeyLast4() : null);
         out.put("secretKeySet", sec);
         out.put("secretKeyLast4", sec ? row.getSecretKeyLast4() : null);
-        out.put("tenant", row != null && present(row.getPayazaTenant()) ? row.getPayazaTenant() : "live");
-        out.put("usable", pub && sec);
+        out.put("webhookSecretSet", wh);
+        out.put("webhookSecretLast4", wh ? row.getWebhookSecretLast4() : null);
+        out.put("source", sec ? "platform" : "none");
+        out.put("usable", sec);
         return out;
     }
 
     /**
-     * SA write of their branch Payaza bundle. Blank secret fields keep
-     * the saved value; tenant saves as sent; clear=true wipes the
-     * whole branch bundle back to platform.
+     * SA write of their branch Paystack bundle. Blank fields keep the
+     * saved value (so the webhook secret can be added on its own);
+     * clear=true wipes the whole branch bundle back to platform.
      */
     @Transactional
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
-    public Map<String, Object> setPayazaKeys(User sa, String publicKey, String secretKey,
-            String tenant, boolean clear) {
+    public Map<String, Object> setPaystackKeys(User sa, String secretKey,
+            String webhookSecret, boolean clear) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
-            throw ApiException.forbidden("Only a super admin can set Payaza credentials for their branch.");
+            throw ApiException.forbidden("Only a super admin can set Paystack credentials for their branch.");
         }
         var setting = settingRepo.findBySuperAdminId(sa.getId())
                 .orElseGet(() -> BranchGatewaySetting.builder()
                         .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
-        var before = payazaKeyStatus(sa.getId());
+        var before = paystackKeyStatus(sa.getId());
         if (clear) {
-            setting.setGhPayazaPublicKey(null); setting.setGhPayazaPublicKeyLast4(null);
-            setting.setGhPayazaSecretKey(null); setting.setGhPayazaSecretKeyLast4(null);
-            setting.setGhPayazaTenant(null);
+            setting.setGhPaystackSecretKey(null); setting.setGhPaystackSecretKeyLast4(null);
+            setting.setGhPaystackWebhookSecret(null); setting.setGhPaystackWebhookSecretLast4(null);
         } else {
-            if (present(publicKey)) {
-                var v = publicKey.trim();
-                setting.setGhPayazaPublicKey(encryptOrThrow(v));
-                setting.setGhPayazaPublicKeyLast4(last4(v));
-            }
             if (present(secretKey)) {
-                var v = secretKey.trim();
-                setting.setGhPayazaSecretKey(encryptOrThrow(v));
-                setting.setGhPayazaSecretKeyLast4(last4(v));
+                var v = requirePaystackSecret(secretKey);
+                setting.setGhPaystackSecretKey(encryptOrThrow(v));
+                setting.setGhPaystackSecretKeyLast4(last4(v));
             }
-            var tenantV = requirePayazaTenant(tenant);
-            if (tenantV != null) setting.setGhPayazaTenant(tenantV);
-            boolean pub = present(setting.getGhPayazaPublicKey());
-            boolean sec = present(setting.getGhPayazaSecretKey());
-            if (pub != sec) {
+            var wh = optPaystackWebhookSecret(webhookSecret);
+            if (wh != null) {
+                setting.setGhPaystackWebhookSecret(encryptOrThrow(wh));
+                setting.setGhPaystackWebhookSecretLast4(last4(wh));
+            }
+            if (!present(setting.getGhPaystackSecretKey())) {
                 throw ApiException.badRequest(
-                        "Payaza needs both the public key and the secret key — paste both, or use Use platform.");
+                        "Paste the Paystack secret key, or use Use platform.");
             }
         }
         setting.setUpdatedBy(sa.getId());
         setting.setUpdatedAt(Instant.now());
         var saved = settingRepo.save(setting);
-        var after = payazaKeyStatus(sa.getId());
-        auditService.log(sa.getId(), "SET_PAYAZA_KEYS", "branch_gateway_settings", saved.getId(),
-                Map.of("publicKeySet", before.get("publicKeySet"), "secretKeySet", before.get("secretKeySet"),
-                        "tenant", String.valueOf(before.get("tenant"))),
-                Map.of("publicKeySet", after.get("publicKeySet"), "secretKeySet", after.get("secretKeySet"),
-                        "tenant", String.valueOf(after.get("tenant"))), null);
+        var after = paystackKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "SET_PAYSTACK_KEYS", "branch_gateway_settings", saved.getId(),
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "webhookSecretSet", before.get("webhookSecretSet")),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "webhookSecretSet", after.get("webhookSecretSet")), null);
         return after;
     }
 
-    /** Owner write of the platform Payaza bundle. Same blank/clear rules. */
+    /** Owner write of the platform Paystack bundle. Same blank/clear rules. */
     @Transactional
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
-    public Map<String, Object> setPlatformPayazaKey(User owner, String publicKey, String secretKey,
-            String tenant, boolean clear) {
+    public Map<String, Object> setPlatformPaystackKey(User owner, String secretKey,
+            String webhookSecret, boolean clear) {
         if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
-            throw ApiException.forbidden("Only the site owner can set the platform Payaza credentials.");
+            throw ApiException.forbidden("Only the site owner can set the platform Paystack credentials.");
         }
-        var before = platformPayazaKeyStatus();
+        var before = platformPaystackKeyStatus();
         if (clear) {
-            platformKeyRepo.deleteById("PAYAZA");
+            platformKeyRepo.deleteById("PAYSTACK");
         } else {
-            var row = platformKeyRepo.findById("PAYAZA")
-                    .orElseGet(() -> PlatformGatewayKey.builder().gateway("PAYAZA").build());
-            if (present(publicKey)) {
-                var v = publicKey.trim();
-                row.setPayazaPublicKey(encryptOrThrow(v));
-                row.setPayazaPublicKeyLast4(last4(v));
-            }
+            var row = platformKeyRepo.findById("PAYSTACK")
+                    .orElseGet(() -> PlatformGatewayKey.builder().gateway("PAYSTACK").build());
             if (present(secretKey)) {
-                var v = secretKey.trim();
+                var v = requirePaystackSecret(secretKey);
                 row.setEncryptedSecretKey(encryptOrThrow(v));
                 row.setSecretKeyLast4(last4(v));
             }
-            var tenantV = requirePayazaTenant(tenant);
-            if (tenantV != null) row.setPayazaTenant(tenantV);
-            boolean pub = present(row.getPayazaPublicKey());
-            boolean sec = present(row.getEncryptedSecretKey());
-            if (pub != sec) {
-                throw ApiException.badRequest(
-                        "Payaza needs both the public key and the secret key — paste both.");
+            var wh = optPaystackWebhookSecret(webhookSecret);
+            if (wh != null) {
+                row.setEncryptedWebhookSecret(encryptOrThrow(wh));
+                row.setWebhookSecretLast4(last4(wh));
+            }
+            if (!present(row.getEncryptedSecretKey())) {
+                throw ApiException.badRequest("Paste the Paystack secret key, or use Remove.");
             }
             row.setUpdatedAt(Instant.now());
             platformKeyRepo.save(row);
         }
-        var after = platformPayazaKeyStatus();
-        auditService.log(owner.getId(), "SET_PLATFORM_PAYAZA_KEYS", "platform_gateway_keys", null,
-                Map.of("publicKeySet", before.get("publicKeySet"), "secretKeySet", before.get("secretKeySet"),
-                        "tenant", String.valueOf(before.get("tenant"))),
-                Map.of("publicKeySet", after.get("publicKeySet"), "secretKeySet", after.get("secretKeySet"),
-                        "tenant", String.valueOf(after.get("tenant"))), null);
+        var after = platformPaystackKeyStatus();
+        auditService.log(owner.getId(), "SET_PLATFORM_PAYSTACK_KEYS", "platform_gateway_keys", null,
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "webhookSecretSet", before.get("webhookSecretSet")),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "webhookSecretSet", after.get("webhookSecretSet")), null);
         return after;
     }
 
-    /** Resolved Payaza bundle for a branch (branch keys win; per-field fallback). */
-    public PayazaCredentials payazaCredentialsForBranch(UUID saId) {
+    /** Resolved Paystack bundle for a branch (branch wins, else platform). */
+    public PaystackCredentials paystackCredentialsForBranch(UUID saId) {
         var s = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
-        var row = platformKeyRepo.findById("PAYAZA").orElse(null);
-        String bPub = s == null ? null : decryptOrNull(s.getGhPayazaPublicKey());
-        String bSec = s == null ? null : decryptOrNull(s.getGhPayazaSecretKey());
-        String pPub = row == null ? null : decryptOrNull(row.getPayazaPublicKey());
-        String pSec = row == null ? null : decryptOrNull(row.getEncryptedSecretKey());
-        boolean branch = present(bPub) && present(bSec);
-        String tenant = s != null && present(s.getGhPayazaTenant()) ? s.getGhPayazaTenant()
-                : row != null && present(row.getPayazaTenant()) ? row.getPayazaTenant() : "live";
-        return new PayazaCredentials(branch ? bPub : pPub, branch ? bSec : pSec,
-                tenant,
-                branch ? "branch" : (present(pPub) && present(pSec) ? "platform" : "none"));
+        String branchSecret = s == null ? null : decryptOrNull(s.getGhPaystackSecretKey());
+        if (present(branchSecret) && paystackMode(branchSecret) != null) {
+            return new PaystackCredentials(branchSecret,
+                    decryptOrNull(s.getGhPaystackWebhookSecret()), "branch");
+        }
+        var row = platformKeyRepo.findById("PAYSTACK").orElse(null);
+        String platformSecret = row == null ? null : decryptOrNull(row.getEncryptedSecretKey());
+        if (present(platformSecret) && paystackMode(platformSecret) != null) {
+            return new PaystackCredentials(platformSecret,
+                    decryptOrNull(row.getEncryptedWebhookSecret()), "platform");
+        }
+        return new PaystackCredentials(null, null, "none");
     }
 
-    public PayazaCredentials payazaCredentialsFor(User user) {
+    public PaystackCredentials paystackCredentialsFor(User user) {
         var saId = user == null ? Optional.<UUID>empty() : resolveBranchSuperAdmin(user);
-        return payazaCredentialsForBranch(saId.orElse(null));
+        return paystackCredentialsForBranch(saId.orElse(null));
     }
 
-    public PayazaCredentials payazaCredentialsForUserId(UUID userId) {
+    public PaystackCredentials paystackCredentialsForUserId(UUID userId) {
         var saId = resolveBranchSuperAdminId(userId);
-        return payazaCredentialsForBranch(saId.orElse(null));
+        return paystackCredentialsForBranch(saId.orElse(null));
     }
 
     /** Platform-only bundle (owner Test connection). */
-    public PayazaCredentials platformPayazaCredentials() {
-        return payazaCredentialsForBranch(null);
+    public PaystackCredentials platformPaystackCredentials() {
+        return paystackCredentialsForBranch(null);
     }
 
     public Optional<UUID> resolveBranchSuperAdminId(UUID userId) {

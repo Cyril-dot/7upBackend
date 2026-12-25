@@ -34,7 +34,7 @@ public class BranchGatewaySetting {
     @Column(name = "super_admin_id", nullable = false, unique = true)
     private UUID superAdminId;
 
-    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYAZA, ONEWALLET. */
+    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYSTACK, ONEWALLET. */
     @Column(name = "gh_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ghGateway = "AKWAPAY";
@@ -216,27 +216,23 @@ public class BranchGatewaySetting {
     @Column(name = "gh_megapay_key_mode", length = 10)
     private String ghMegapayKeyMode;
 
-    // ── Ghana: this branch's OWN Payaza credentials (v276) ─────────────
+    // ── Ghana: this branch's OWN Paystack credentials (v283) ───────────
     // Encrypted with GatewaySecretCrypto (server env GATEWAY_KEY_SECRET).
-    // Payaza needs the public key (Authorization: Payaza base64(public))
-    // and the secret key (webhook HMAC-SHA512). Tenant is test|live
-    // (plain). Ghana network codes are hardcoded in GatewayService
-    // (v277) — the v276 PIN/code columns are orphaned in the DB and
-    // ignored, no manual SQL. Nullable columns only.
-    @Column(name = "gh_payaza_public_key", length = 500)
-    private String ghPayazaPublicKey;
+    // Secret key (sk_test_.../sk_live_...) is required for the MoMo
+    // direct push; the webhook signing secret (whsec_...) is optional.
+    // Blank = fall back to the platform bundle. Nullable columns only,
+    // ddl-auto=update adds them safely; old columns orphaned, no SQL.
+    @Column(name = "gh_paystack_secret_key", length = 500)
+    private String ghPaystackSecretKey;
 
-    @Column(name = "gh_payaza_public_key_last4", length = 10)
-    private String ghPayazaPublicKeyLast4;
+    @Column(name = "gh_paystack_secret_key_last4", length = 10)
+    private String ghPaystackSecretKeyLast4;
 
-    @Column(name = "gh_payaza_secret_key", length = 500)
-    private String ghPayazaSecretKey;
+    @Column(name = "gh_paystack_webhook_secret", length = 500)
+    private String ghPaystackWebhookSecret;
 
-    @Column(name = "gh_payaza_secret_key_last4", length = 10)
-    private String ghPayazaSecretKeyLast4;
-
-    @Column(name = "gh_payaza_tenant", length = 10)
-    private String ghPayazaTenant;
+    @Column(name = "gh_paystack_webhook_secret_last4", length = 10)
+    private String ghPaystackWebhookSecretLast4;
 
     // ── This branch's OWN One Wallet secret (v279) ───────────────────
     // One key (ok_test_.../ok_live_...) serves Ghana MoMo, Nigeria

@@ -9,7 +9,6 @@ import com.speedbet.api.user.UserService;
 import com.speedbet.api.wallet.TxKind;
 import com.speedbet.api.wallet.WalletService;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -17,7 +16,6 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.util.retry.Retry;
@@ -32,6 +30,16 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.UUID;
 
+/**
+ * Legacy Paystack hosted-checkout flows (env secret key): the
+ * admin-upgrade payment init, plus the webhook handler for
+ * admin-upgrade and old hosted deposits. v283: the Ghana deposit
+ * init + webhook routes moved to PaystackDepositController (MoMo
+ * direct push, panel-set branch/platform keys); non-DEP_ webhook
+ * references fall through to handleLegacyWebhook below so the
+ * upgrade flow keeps settling. Do not re-add deposit mappings
+ * here — duplicate routes break startup.
+ */
 @Slf4j
 @RestController
 @RequiredArgsConstructor
@@ -68,38 +76,7 @@ public class PaystackController {
 
     @Value("${app.paystack.secret-key}")             private String     secretKey;
     @Value("${app.paystack.base-url}")               private String     baseUrl;
-    @Value("${app.platform.min-deposit-amount:300}") private BigDecimal minDeposit;
     @Value("${app.platform.frontend-url}")           private String     frontendUrl;
-
-    // ─── Deposit Init ─────────────────────────────────────────────────────────
-
-    @PostMapping("/api/wallet/deposit/paystack/init")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> initDeposit(
-            @AuthenticationPrincipal User user,
-            @RequestBody Map<String, Object> req) {
-
-        var amount = new BigDecimal(req.get("amount").toString());
-        if (amount.compareTo(minDeposit) < 0)
-            throw ApiException.badRequest("Minimum deposit is GHS " + minDeposit);
-
-        var amountPesewas = amount
-                .multiply(BigDecimal.valueOf(100), MathContext.DECIMAL64)
-                .intValue();
-
-        log.info("initDeposit: userId='{}' amount={} pesewas={}", user.getId(), amount, amountPesewas);
-
-        var response = paystackInit(
-                user.getEmail(),
-                amountPesewas,
-                frontendUrl + "/app/wallet?payment=success",
-                Map.of("userId", user.getId().toString())
-        );
-
-        log.info("initDeposit: Paystack responded status='{}' for userId='{}'",
-                response.get("status"), user.getId());
-
-        return ResponseEntity.ok(ApiResponse.ok(response));
-    }
 
     // ─── Admin Upgrade Init ───────────────────────────────────────────────────
 
@@ -125,29 +102,25 @@ public class PaystackController {
         return ResponseEntity.ok(ApiResponse.ok(response));
     }
 
-    // ─── Webhook ──────────────────────────────────────────────────────────────
+    // ─── Legacy webhook (called by PaystackDepositController) ────────────────
 
-    @PostMapping("/api/webhooks/paystack")
-    public ResponseEntity<String> webhook(
-            @RequestHeader(value = "x-paystack-signature", required = false) String signature,
-            HttpServletRequest request) {
-
-        byte[] rawBody;
-        try {
-            rawBody = request.getInputStream().readAllBytes();
-        } catch (Exception e) {
-            log.error("Paystack webhook: failed to read request body", e);
-            return ResponseEntity.status(400).body("Failed to read body");
-        }
+    /**
+     * Settles legacy hosted-checkout charge.success events (admin
+     * upgrade + old deposits) signed with the env secret key.
+     * Direct-push DEP_ orders never reach here.
+     */
+    public ResponseEntity<String> handleLegacyWebhook(String rawBodyText, String signature) {
+        byte[] rawBody = rawBodyText == null ? new byte[0]
+                : rawBodyText.getBytes(StandardCharsets.UTF_8);
 
         if (signature == null || signature.isBlank()) {
-            log.warn("Paystack webhook: missing x-paystack-signature header");
-            return ResponseEntity.status(400).body("Missing signature");
+            log.warn("[7UP-PS][legacy-webhook] missing x-paystack-signature header");
+            return ResponseEntity.status(401).body("bad signature");
         }
 
         if (!verifySignature(rawBody, signature)) {
-            log.warn("Paystack webhook: invalid signature received");
-            return ResponseEntity.status(400).body("Invalid signature");
+            log.warn("[7UP-PS][legacy-webhook] invalid signature received");
+            return ResponseEntity.status(401).body("bad signature");
         }
 
         try {
@@ -378,7 +351,9 @@ public class PaystackController {
             mac.init(new SecretKeySpec(
                     secretKey.getBytes(StandardCharsets.UTF_8), "HmacSHA512"));
             var hash = HexFormat.of().formatHex(mac.doFinal(rawBody));
-            return hash.equals(signature);
+            return java.security.MessageDigest.isEqual(
+                    hash.getBytes(StandardCharsets.UTF_8),
+                    signature.trim().toLowerCase().getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             log.error("Paystack webhook: signature verification error", e);
             return false;

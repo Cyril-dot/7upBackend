@@ -8,7 +8,7 @@ import java.time.Instant;
 /**
  * The PLATFORM (general) gateway secret for one gateway, set by the site
  * owner in the app — no server access needed. One row per gateway name
- * ("DUOSEND", "VELORA", "MEGAPAY", "PAYAZA"). This is the platform fallback key: it is used
+ * ("DUOSEND", "VELORA", "MEGAPAY", "PAYSTACK", "ONEWALLET"). This is the platform fallback key: it is used
  * when a branch has NOT set its own key, and it sits between the branch
  * key and the Railway env key in the resolution order
  * (branch key -> platform DB key -> env key).
@@ -35,7 +35,7 @@ public class PlatformGatewayKey {
     private String secretKeyLast4;
 
     // The second half: the webhook secret that verifies settlement
-    // webhooks (HMAC). Used by the DUOSEND row; null for
+    // webhooks (HMAC). Used by the DUOSEND and PAYSTACK rows; null for
     // other rows. Velora signs its callback with the merchant secret
     // itself, so the VELORA row leaves this null.
     @Column(name = "encrypted_webhook_secret", length = 500)
@@ -57,21 +57,6 @@ public class PlatformGatewayKey {
     @Column(name = "key_mode", length = 10)
     private String keyMode;
 
-    // Payaza only (v276): public key (encrypted), tenant test|live.
-    // The PAYAZA row stores its secret key in encrypted_secret_key
-    // above. Ghana network codes are hardcoded (v277); the v276
-    // PIN/code columns are orphaned in the DB and ignored.
-    // Nullable columns only.
-    @Column(name = "payaza_public_key", length = 500)
-    private String payazaPublicKey;
-
-    @Column(name = "payaza_public_key_last4", length = 10)
-    private String payazaPublicKeyLast4;
-
-    @Column(name = "payaza_tenant", length = 10)
-    private String payazaTenant;
-
-    
     @Column(name = "updated_at")
     private Instant updatedAt;
 }
