@@ -29,6 +29,16 @@ public class ZentPayPendingPayment {
     @Column(name = "reference", nullable = false, unique = true, length = 64)
     private String reference;
 
+    /**
+     * ZentPay's own reference from the charge response
+     * data.reference (v286, e.g. ZP_DIR_...) — verify-otp and
+     * verify are addressed by THIS reference, not our DEP_ one
+     * ("Transaction reference not found" when DEP_ was sent).
+     * Null until captured; new column via ddl-auto=update.
+     */
+    @Column(name = "provider_reference", length = 128)
+    private String providerReference;
+
     @Column(name = "user_id", nullable = false)
     private UUID userId;
 

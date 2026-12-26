@@ -23,14 +23,16 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.util.UriUtils;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -38,7 +40,11 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
- * ZentPay Ghana MoMo direct-push deposits (v284).
+ * ZentPay Ghana MoMo direct-push deposits (v284; v286 provider
+ * reference: ZentPay assigns its own data.reference — verify-otp
+ * and verify are addressed by that reference, captured and stored
+ * as providerReference, never by our DEP_ reference, which
+ * ZentPay answers "Transaction reference not found").
  * POST /api/wallet/deposit/zentpay/init {amount, network, phone}
  * fires the MoMo prompt straight to the phone
  * (POST /v1/charges/charge, Idempotency-Key stored per attempt);
@@ -150,8 +156,13 @@ public class ZentPayDepositController {
         var data = ZentPayClient.nested(res.body(), "data");
         var providerStatus = data == null ? null : ZentPayClient.str(data, "status");
         var ussd = ZentPayClient.ussdFallback(res.body());
-        log.info("[7UP-ZP][{}] HTTP {} ref='{}' data.status={} next_action={} requires_otp={} ussd_fallback={}",
-                tag, res.status(), pending.getReference(), providerStatus,
+        // v286: ZentPay's own reference — capture BEFORE any branch
+        // (incl. OTP rejection) so verify-otp/verify can address it.
+        if (captureProviderReference(pending, res.body(), tag))
+            pendingRepo.save(pending);
+        log.info("[7UP-ZP][{}] HTTP {} ref='{}' providerReference='{}' data.status={} next_action={} requires_otp={} ussd_fallback={}",
+                tag, res.status(), pending.getReference(),
+                pending.getProviderReference(), providerStatus,
                 ZentPayClient.nextActionType(res.body()),
                 ZentPayClient.bool(res.body(), "requires_otp"),
                 ussd != null ? "present" : "none");
@@ -214,16 +225,17 @@ public class ZentPayDepositController {
         if (!creds.usable())
             return ResponseEntity.ok(ApiResponse.ok(
                     pendingShape(pending, "Payment is still pending.")));
-        log.info("[7UP-ZP][otp] submit ref='{}' (code not logged)", ref);
+        var effective = effectiveReference(pending);
+        log.info("[7UP-ZP][otp] submit ref='{}' providerReference='{}' effective='{}' (code not logged)",
+                ref, pending.getProviderReference(), effective);
         ZentPayClient.CallResult res;
         try {
-            res = client.call(HttpMethod.POST,
-                    "/v1/charges/" + URLEncoder.encode(ref, StandardCharsets.UTF_8)
-                            + "/verify-otp",
+            res = client.call(HttpMethod.POST, verifyOtpPath(effective),
                     Map.of("otp", otp), creds.secretKey(),
                     UUID.randomUUID().toString(), "verify-otp");
         } catch (ApiException e) {
-            log.warn("[7UP-ZP][otp] unknown outcome ref='{}' — {}", ref, e.getMessage());
+            log.warn("[7UP-ZP][otp] unknown outcome ref='{}' providerReference='{}' — {}",
+                    ref, pending.getProviderReference(), e.getMessage());
             return ResponseEntity.ok(ApiResponse.ok(pendingShape(pending,
                     "Still confirming your payment. Do not pay again.")));
         }
@@ -245,6 +257,8 @@ public class ZentPayDepositController {
         var alreadyCredited = walletService.creditedDepositAmount(ref);
         if (alreadyCredited.isPresent()) {
             var out = baseShape(ref, alreadyCredited.get());
+            pendingRepo.findByReference(ref).ifPresent(p ->
+                    out.put("providerReference", p.getProviderReference()));
             out.put("status", "success");
             out.put("credited", false);
             out.put("message", "Payment was already processed.");
@@ -272,21 +286,22 @@ public class ZentPayDepositController {
     Map<String, Object> verifyAndShape(ZentPayPendingPayment pending,
             ZentPayCredentials creds) {
         if ("SUCCESS".equals(pending.getStatus())) return successShape(pending, false);
+        var effective = effectiveReference(pending);
         ZentPayClient.CallResult res;
         try {
-            res = client.call(HttpMethod.GET,
-                    "/v1/charges/verify/" + URLEncoder.encode(
-                            pending.getReference(), StandardCharsets.UTF_8),
+            res = client.call(HttpMethod.GET, verifyPath(effective),
                     null, creds.secretKey(), null, "verify");
         } catch (ApiException e) {
-            log.warn("[7UP-ZP][verify] unreachable ref='{}' — {}",
-                    pending.getReference(), e.getMessage());
+            log.warn("[7UP-ZP][verify] unreachable ref='{}' providerReference='{}' — {}",
+                    pending.getReference(), pending.getProviderReference(),
+                    e.getMessage());
             return pendingOrExpired(pending);
         }
         if (res.status() < 200 || res.status() >= 300
                 || ZentPayClient.callRejected(res.body())) {
-            log.warn("[7UP-ZP][verify] HTTP {} ref='{}' detail='{}'",
+            log.warn("[7UP-ZP][verify] HTTP {} ref='{}' providerReference='{}' detail='{}'",
                     res.status(), pending.getReference(),
+                    pending.getProviderReference(),
                     ZentPayClient.providerMessage(res.body()));
             return pendingOrExpired(pending);
         }
@@ -298,13 +313,17 @@ public class ZentPayDepositController {
             Map<String, Object> body) {
         var data = ZentPayClient.nested(body, "data");
         var providerStatus = data == null ? null : ZentPayClient.str(data, "status");
+        // v286 legacy rows: queried by DEP_ (no provider reference
+        // stored yet) — capture data.reference here so the credit
+        // rule below checks against the captured reference.
+        captureProviderReference(pending, body, "verify");
         if (providerStatus != null) pending.setProviderStatus(providerStatus);
         var ussd = ZentPayClient.ussdFallback(body);
         if (ussd != null) pending.setUssdFallback(ussd);
         pending.setUpdatedAt(Instant.now());
         pendingRepo.save(pending);
-        log.info("[7UP-ZP][verify] ref='{}' data.status={} amount={} fee={} net_amount={} currency={}",
-                pending.getReference(), providerStatus,
+        log.info("[7UP-ZP][verify] ref='{}' providerReference='{}' data.status={} amount={} fee={} net_amount={} currency={}",
+                pending.getReference(), pending.getProviderReference(), providerStatus,
                 data == null ? null : ZentPayClient.decimal(data, "amount"),
                 data == null ? null : ZentPayClient.decimal(data, "fee"),
                 data == null ? null : ZentPayClient.decimal(data, "net_amount"),
@@ -313,15 +332,15 @@ public class ZentPayDepositController {
         var s = providerStatus == null ? "" : providerStatus.trim().toUpperCase();
         if (s.equals("SUCCESS")) {
             if (ZentPayClient.verifyCreditable(body, pending.getAmount(),
-                    pending.getReference())) {
+                    effectiveReference(pending))) {
                 return creditOnce(pending, body);
             }
             // Success but not the exact amount/reference — never
             // credit; fail plainly for support reconciliation.
             var reason = "Confirmed amount differs for this deposit"
                     + " — not credited. Contact support.";
-            log.error("[7UP-ZP][credit] MISMATCH ref='{}' received={} expected={} currency={} reference={} — NOT crediting",
-                    pending.getReference(),
+            log.error("[7UP-ZP][credit] MISMATCH ref='{}' providerReference='{}' received={} expected={} currency={} reference={} — NOT crediting",
+                    pending.getReference(), pending.getProviderReference(),
                     data == null ? null : ZentPayClient.decimal(data, "amount"),
                     pending.getAmount(),
                     data == null ? null : ZentPayClient.str(data, "currency"),
@@ -370,6 +389,9 @@ public class ZentPayDepositController {
         metadata.put("channel", "mobile_money");
         if (pending.getNetwork() != null) metadata.put("network", pending.getNetwork());
         metadata.put("reference", pending.getReference());
+        if (pending.getProviderReference() != null
+                && !pending.getProviderReference().isBlank())
+            metadata.put("providerReference", pending.getProviderReference());
         metadata.put("currency", "GHS");
         metadata.put("source", pending.getCredentialSource());
         var data = ZentPayClient.nested(verified, "data");
@@ -394,8 +416,9 @@ public class ZentPayDepositController {
         pending.setCreditedAt(Instant.now());
         pending.setUpdatedAt(Instant.now());
         pendingRepo.save(pending);
-        log.info("[7UP-ZP][credit] CREDITED ref='{}' amount={} GHS fee={} net_amount={} source={} (full amount, house absorbs fee)",
-                pending.getReference(), pending.getAmount(), fee, net,
+        log.info("[7UP-ZP][credit] CREDITED ref='{}' providerReference='{}' amount={} GHS fee={} net_amount={} source={} (full amount, house absorbs fee)",
+                pending.getReference(), pending.getProviderReference(),
+                pending.getAmount(), fee, net,
                 pending.getCredentialSource());
         try {
             referralService.attributeCommission(pending.getUserId(), pending.getAmount());
@@ -424,14 +447,24 @@ public class ZentPayDepositController {
         var signature = request.getHeader("x-zentpay-signature");
         var payload = client.parseQuiet(rawBody);
         var event = webhookEvent(payload);
-        var reference = webhookReference(payload);
-        log.info("[7UP-ZP][webhook] event={} ref='{}'", event, reference);
+        // v286: the payload may carry ZentPay's own reference, our
+        // DEP_ reference, or both in different variants — collect
+        // every candidate and match by either.
+        var refCandidates = webhookReferences(payload);
+        var reference = refCandidates.isEmpty() ? null : refCandidates.get(0);
+        log.info("[7UP-ZP][webhook] event={} refs={}", event, refCandidates);
         if (signature == null || signature.isBlank())
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad signature");
         if (reference == null) return ResponseEntity.ok("ignored");
-        var pending = pendingRepo.findByReference(reference).orElse(null);
+        ZentPayPendingPayment pending = null;
+        for (var candidate : refCandidates) {
+            pending = pendingRepo
+                    .findByReferenceOrProviderReference(candidate, candidate)
+                    .orElse(null);
+            if (pending != null) break;
+        }
         if (pending == null) {
-            log.warn("[7UP-ZP][webhook] unknown reference '{}' — no credit", reference);
+            log.warn("[7UP-ZP][webhook] unknown references {} — no credit", refCandidates);
             return ResponseEntity.ok("unknown");
         }
         // Candidate bundles: the one that owns this order, plus the
@@ -460,17 +493,35 @@ public class ZentPayDepositController {
         if (!"charge.success".equals(event) && !"charge.failed".equals(event))
             return ResponseEntity.ok("ignored");
         if ("SUCCESS".equals(pending.getStatus())) return ResponseEntity.ok("already-credited");
+        // Signature verified: persist ZentPay's reference from the
+        // payload (when we matched by DEP_ and none is stored yet)
+        // BEFORE re-verifying, so verify addresses the provider ref.
+        if (pending.getProviderReference() == null
+                || pending.getProviderReference().isBlank()) {
+            for (var candidate : refCandidates) {
+                if (!candidate.equals(pending.getReference())) {
+                    pending.setProviderReference(candidate);
+                    pending.setUpdatedAt(Instant.now());
+                    pendingRepo.save(pending);
+                    log.info("[7UP-ZP][webhook] ref='{}' providerReference='{}' captured from payload",
+                            pending.getReference(), candidate);
+                    break;
+                }
+            }
+        }
         // A FAILED row (e.g. expired) still re-verifies on a signed
         // charge.success: a late real success credits exactly once;
         // a mismatch/failed verify simply stays failed.
         try {
             var shape = verifyAndShape(pending, verifiedWith);
-            log.info("[7UP-ZP][webhook] verified ref='{}' outcome='{}'",
-                    reference, shape.get("status"));
+            log.info("[7UP-ZP][webhook] verified ref='{}' providerReference='{}' outcome='{}'",
+                    pending.getReference(), pending.getProviderReference(),
+                    shape.get("status"));
             return ResponseEntity.ok("ok");
         } catch (ApiException e) {
-            log.error("[7UP-ZP][webhook] verification failed ref='{}': {}",
-                    reference, e.getMessage());
+            log.error("[7UP-ZP][webhook] verification failed ref='{}' providerReference='{}': {}",
+                    pending.getReference(), pending.getProviderReference(),
+                    e.getMessage());
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("retry");
         }
     }
@@ -483,20 +534,96 @@ public class ZentPayDepositController {
 
     /** Defensive reference read across documented-shape variants. */
     static String webhookReference(Map<String, Object> payload) {
-        var ref = ZentPayClient.str(payload, "reference");
-        if (ref != null) return ref;
+        var refs = webhookReferences(payload);
+        return refs.isEmpty() ? null : refs.get(0);
+    }
+
+    /**
+     * Every candidate reference in the payload, in variant order
+     * (top level, data, data.charge, charge; reference /
+     * provider_reference / providerReference at each level),
+     * de-duplicated. The payload may carry our DEP_ reference,
+     * ZentPay's own reference, or both (v286).
+     */
+    static List<String> webhookReferences(Map<String, Object> payload) {
+        var out = new LinkedHashSet<String>();
+        if (payload == null) return List.of();
+        var levels = new ArrayList<Map<String, Object>>();
+        levels.add(payload);
         var data = ZentPayClient.nested(payload, "data");
         if (data != null) {
-            ref = ZentPayClient.str(data, "reference");
-            if (ref != null) return ref;
-            var charge = ZentPayClient.nested(data, "charge");
-            if (charge != null) {
-                ref = ZentPayClient.str(charge, "reference");
-                if (ref != null) return ref;
-            }
+            levels.add(data);
+            var dataCharge = ZentPayClient.nested(data, "charge");
+            if (dataCharge != null) levels.add(dataCharge);
         }
         var charge = ZentPayClient.nested(payload, "charge");
-        return charge == null ? null : ZentPayClient.str(charge, "reference");
+        if (charge != null) levels.add(charge);
+        for (var level : levels) {
+            for (var key : List.of("reference", "provider_reference",
+                    "providerReference")) {
+                var v = level.get(key);
+                if (v != null && !v.toString().isBlank())
+                    out.add(v.toString().trim());
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    /**
+     * ZentPay's own reference from a charge / verify-otp / verify
+     * response: exact data.reference; the top-level reference is
+     * used ONLY when there is no data object at all (v286).
+     */
+    static String providerReferenceFrom(Map<String, Object> body) {
+        if (body == null) return null;
+        var data = ZentPayClient.nested(body, "data");
+        var v = data != null ? data.get("reference") : body.get("reference");
+        if (v == null || v.toString().isBlank()) return null;
+        return v.toString().trim();
+    }
+
+    /**
+     * Stores the provider reference when present. Never overwrites
+     * a different stored one silently — logs the mismatch and
+     * keeps the first. Returns true when newly stored.
+     */
+    private boolean captureProviderReference(ZentPayPendingPayment pending,
+            Map<String, Object> body, String tag) {
+        var incoming = providerReferenceFrom(body);
+        if (incoming == null) return false;
+        if (incoming.length() > 128) incoming = incoming.substring(0, 128);
+        var stored = pending.getProviderReference();
+        if (stored == null || stored.isBlank()) {
+            pending.setProviderReference(incoming);
+            pending.setUpdatedAt(Instant.now());
+            log.info("[7UP-ZP][{}] ref='{}' providerReference='{}' captured",
+                    tag, pending.getReference(), incoming);
+            return true;
+        }
+        if (!stored.equals(incoming)) {
+            log.warn("[7UP-ZP][{}] ref='{}' providerReference MISMATCH stored='{}' incoming='{}' — keeping first",
+                    tag, pending.getReference(), stored, incoming);
+        }
+        return false;
+    }
+
+    /** Reference ZentPay knows: providerReference, else our DEP_. */
+    static String effectiveReference(ZentPayPendingPayment pending) {
+        var pr = pending.getProviderReference();
+        return pr != null && !pr.isBlank() ? pr : pending.getReference();
+    }
+
+    /** POST /v1/charges/:reference/verify-otp (path-segment encoded). */
+    static String verifyOtpPath(String effectiveReference) {
+        return "/v1/charges/"
+                + UriUtils.encodePathSegment(effectiveReference, StandardCharsets.UTF_8)
+                + "/verify-otp";
+    }
+
+    /** GET /v1/charges/verify/:reference (path-segment encoded). */
+    static String verifyPath(String effectiveReference) {
+        return "/v1/charges/verify/"
+                + UriUtils.encodePathSegment(effectiveReference, StandardCharsets.UTF_8);
     }
 
     /** Background reconciliation for pending prompts (also marks expiry). */
@@ -616,6 +743,7 @@ public class ZentPayDepositController {
     private Map<String, Object> baseShape(String reference, BigDecimal amount) {
         var out = new LinkedHashMap<String, Object>();
         out.put("reference", reference);
+        out.put("providerReference", null);
         out.put("amount", amount);
         out.put("total", amount);
         out.put("fee", BigDecimal.ZERO);
@@ -629,6 +757,7 @@ public class ZentPayDepositController {
 
     private Map<String, Object> baseShape(ZentPayPendingPayment pending) {
         var out = baseShape(pending.getReference(), pending.getAmount());
+        out.put("providerReference", pending.getProviderReference());
         out.put("ussdFallback", pending.getUssdFallback());
         if (pending.getNetwork() != null) out.put("network", pending.getNetwork());
         return out;
