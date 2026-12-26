@@ -56,6 +56,8 @@ public class SuperAdminGatewayController {
         out.put("megaPayKeys", gatewayService.megaPayKeyStatus(actor.getId()));
         out.put("paystackKeys", gatewayService.paystackKeyStatus(actor.getId()));
         out.put("paystackPlatformKeys", gatewayService.platformPaystackKeyStatus());
+        out.put("zentPayKeys", gatewayService.zentPayKeyStatus(actor.getId()));
+        out.put("zentPayPlatformKeys", gatewayService.platformZentPayKeyStatus());
         out.put("oneWalletKeys", gatewayService.oneWalletKeyStatus(actor.getId()));
         out.put("oneWalletPlatformKeys", gatewayService.platformOneWalletKeyStatus());
         out.put("megaPayPlatformKeys", gatewayService.platformMegaPayKeyStatus());
@@ -226,6 +228,27 @@ public class SuperAdminGatewayController {
         return ResponseEntity.ok(ApiResponse.ok(saved,
                 clear ? "Your own Paystack credentials were removed. Ghana deposits on your branch now use the platform credentials."
                         : "Your own Paystack credentials were saved."));
+    }
+
+    /**
+     * Direct set of the branch's OWN ZentPay bundle (v284): secret
+     * key (required) + webhook signing secret. Blank fields keep
+     * the saved value; clear=true wipes back to platform. Stored
+     * encrypted, never returned.
+     */
+    @PutMapping("/zentpay-keys")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setZentPayKeys(
+            @AuthenticationPrincipal User actor,
+            @RequestBody Map<String, Object> req) {
+        requireSuperAdmin(actor);
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        java.util.function.Function<String, String> str = k ->
+                req.get(k) == null ? null : req.get(k).toString();
+        var saved = gatewayService.setZentPayKeys(actor, str.apply("secretKey"),
+                str.apply("webhookSecret"), clear);
+        return ResponseEntity.ok(ApiResponse.ok(saved,
+                clear ? "Your own ZentPay credentials were removed. Ghana deposits on your branch now use the platform credentials."
+                        : "Your own ZentPay credentials were saved."));
     }
 
     /**
