@@ -122,9 +122,12 @@ public class ZentPayClient {
 
     /**
      * Credit rule for a verify response: data.status SUCCESS AND
-     * our reference AND the exact decimal amount. Currency is not
-     * in the documented verify shape; when present it must be GHS.
-     * Anything else never credits.
+     * the effective provider reference (ZentPay's own
+     * data.reference captured at charge time, v286 — our DEP_
+     * reference only when none was captured) AND the exact
+     * decimal amount. Currency is not in the documented verify
+     * shape; when present it must be GHS. Anything else never
+     * credits.
      */
     public static boolean verifyCreditable(Map<String, Object> body,
             BigDecimal expected, String reference) {
