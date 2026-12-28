@@ -39,7 +39,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
- * Paystack Ghana MoMo direct-push deposits (v283).
+ * Paystack Ghana MoMo direct-push deposits (v283, v288 OTP window).
  * POST /api/wallet/deposit/paystack/init {amount, network, phone}
  * fires the MoMo prompt straight to the phone (POST /charge);
  * pay_offline = approve the prompt (display_text shown, 180s),
@@ -161,8 +161,12 @@ public class PaystackDepositController {
         var data = PaystackClient.nested(res.body(), "data");
         var providerStatus = data == null ? null : PaystackClient.str(data, "status");
         var displayText = data == null ? null : PaystackClient.str(data, "display_text");
-        log.info("[7UP-PS][{}] HTTP {} ref='{}' data.status={}",
-                tag, res.status(), pending.getReference(), providerStatus);
+        var providerText = firstText(displayText,
+                data == null ? null : PaystackClient.str(data, "gateway_response"),
+                data == null ? null : PaystackClient.str(data, "message"),
+                PaystackClient.providerMessage(res.body()));
+        log.info("[7UP-PS][{}] HTTP {} ref='{}' data.status={} message='{}'",
+                tag, res.status(), pending.getReference(), providerStatus, providerText);
         if (res.status() < 200 || res.status() >= 300
                 || PaystackClient.callRejected(res.body())) {
             var message = PaystackClient.providerMessage(res.body());
@@ -188,20 +192,25 @@ public class PaystackDepositController {
             case "success":
                 return verifyAndShape(pending, creds);
             case "send_otp":
-                return otpShape(pending, displayText != null ? displayText
+                return otpShape(pending, providerText != null ? providerText
                         : "Enter the code sent to your phone.");
             case "failed": {
-                var message = data == null ? null
-                        : PaystackClient.str(data, "gateway_response");
-                if (message == null || message.isBlank())
-                    message = PaystackClient.providerMessage(res.body());
-                if (message == null || message.isBlank())
-                    message = "Payment failed or was cancelled. No money left your account.";
+                var message = providerText != null ? providerText
+                        : "Payment failed or was cancelled. No money left your account.";
                 markFailed(pending, message);
                 return failedShape(pending, message);
             }
             case "pay_offline":
-                return pendingShape(pending, displayText != null ? displayText
+                return pendingShape(pending, providerText != null ? providerText
+                        : "Approve the prompt on your phone.");
+            case "timeout":
+                // v288: prompt timed out at the provider — outcome is
+                // not proven either way, so wait verbatim and let the
+                // status poll / reconcile verify settle it. Never a
+                // generic failure while provider text exists.
+                log.warn("[7UP-PS][{}] data.status=timeout ref='{}' — waiting for verify, not failing",
+                        tag, pending.getReference());
+                return pendingShape(pending, providerText != null ? providerText
                         : "Approve the prompt on your phone.");
             case "open_url":
             case "send_pin":
@@ -212,17 +221,18 @@ public class PaystackDepositController {
                 // push cannot complete on our page (open_url is a
                 // hosted page — never opened). Fail plainly with the
                 // provider text verbatim instead of hanging to expiry.
-                var message = displayText != null ? displayText
-                        : PaystackClient.providerMessage(res.body());
-                if (message == null || message.isBlank())
-                    message = "Payment could not be completed. No money left your account.";
+                var message = providerText != null ? providerText
+                        : "Payment could not be completed. No money left your account.";
                 log.warn("[7UP-PS][{}] unsupported data.status={} ref='{}' — failing plainly, no redirect",
                         tag, s, pending.getReference());
                 markFailed(pending, message);
                 return failedShape(pending, message);
             }
-            default: // pending / ongoing / unknown: wait, never re-charge
-                return pendingShape(pending, displayText != null ? displayText
+            default: // pending / ongoing / unknown: wait verbatim, never re-charge
+                if (!s.isBlank() && !s.equals("pending") && !s.equals("ongoing"))
+                    log.warn("[7UP-PS][{}] unhandled data.status={} ref='{}' — waiting verbatim for verify",
+                            tag, s, pending.getReference());
+                return pendingShape(pending, providerText != null ? providerText
                         : "Approve the prompt on your phone.");
         }
     }
@@ -243,7 +253,7 @@ public class PaystackDepositController {
                 .orElseThrow(() -> ApiException.badRequest("Unknown reference."));
         if ("SUCCESS".equals(pending.getStatus()))
             return ResponseEntity.ok(ApiResponse.ok(successShape(pending, false)));
-        if ("FAILED".equals(pending.getStatus()))
+        if ("FAILED".equals(pending.getStatus()) && !reviveIfOtpWindow(pending))
             return ResponseEntity.ok(ApiResponse.ok(failedShape(pending,
                     pending.getFailureReason() != null ? pending.getFailureReason()
                             : "Payment failed or was cancelled. No money left your account.")));
@@ -251,7 +261,7 @@ public class PaystackDepositController {
         if (!creds.usable())
             return ResponseEntity.ok(ApiResponse.ok(
                     pendingShape(pending, "Payment is still pending.")));
-        log.info("[7UP-PS][otp] submit ref='{}'", ref);
+        log.info("[7UP-PS][otp] submit ref='{}' otpLength={}", ref, otp.length());
         PaystackClient.CallResult res;
         try {
             res = client.call(HttpMethod.POST, "/charge/submit_otp",
@@ -288,10 +298,18 @@ public class PaystackDepositController {
         if (pending == null) throw ApiException.badRequest("Unknown reference.");
         if ("SUCCESS".equals(pending.getStatus()))
             return ResponseEntity.ok(ApiResponse.ok(successShape(pending, false)));
-        if ("FAILED".equals(pending.getStatus()))
+        if ("FAILED".equals(pending.getStatus())) {
+            // v288: a row the old verify-abandoned bug killed inside
+            // the OTP window revives — the code card stays alive and
+            // the next poll verifies for real.
+            if (reviveIfOtpWindow(pending))
+                return ResponseEntity.ok(ApiResponse.ok(otpShape(pending,
+                        pending.getDisplayText() != null ? pending.getDisplayText()
+                                : "Enter the code sent to your phone.")));
             return ResponseEntity.ok(ApiResponse.ok(failedShape(pending,
                     pending.getFailureReason() != null ? pending.getFailureReason()
                             : "Payment failed or was cancelled. No money left your account.")));
+        }
         var creds = gatewayService.paystackCredentialsForUserId(pending.getUserId());
         if (!creds.usable())
             return ResponseEntity.ok(ApiResponse.ok(pendingOrExpired(pending)));
@@ -327,20 +345,47 @@ public class PaystackDepositController {
         return applyVerify(pending, res.body());
     }
 
-    /** Applies a verify body: credit / fail / stay pending. */
+    /**
+     * Applies a verify body: credit / fail / stay pending.
+     * v288 root-cause fix: during the send_otp window (and while a
+     * prompt is outstanding) Paystack verify answers abandoned /
+     * ongoing with gateway_response "The transaction was not
+     * completed" — that is NOT a terminal failure, the customer
+     * simply has not finished yet. The old code markFailed() there,
+     * so the status poll / reconcile killed the order while the OTP
+     * card was showing and submit_otp was never called. Now only an
+     * explicit verify failed/reversed terminal-fails (verbatim);
+     * abandoned terminal-fails only after the 360s expiry window
+     * (verbatim). providerStatus send_otp is preserved across
+     * non-terminal verify answers so the OTP state is never lost.
+     */
     Map<String, Object> applyVerify(PaystackPendingPayment pending,
             Map<String, Object> body) {
         var data = PaystackClient.nested(body, "data");
         var providerStatus = data == null ? null : PaystackClient.str(data, "status");
-        if (providerStatus != null) pending.setProviderStatus(providerStatus);
+        var priorStatus = pending.getProviderStatus();
+        var gatewayResponse = data == null ? null
+                : PaystackClient.str(data, "gateway_response");
+        var dataMessage = data == null ? null : PaystackClient.str(data, "message");
+        var s = providerStatus == null ? "" : providerStatus.trim().toLowerCase();
+        boolean otpPending = "send_otp".equalsIgnoreCase(
+                priorStatus == null ? "" : priorStatus.trim())
+                || s.equals("send_otp");
+        boolean terminal = s.equals("success") || s.equals("failed")
+                || s.equals("reversed")
+                || (s.equals("abandoned") && !withinExpiryWindow(pending));
+        if (providerStatus != null && (terminal || !otpPending))
+            pending.setProviderStatus(providerStatus);
+        else if (otpPending)
+            pending.setProviderStatus("send_otp");
         pending.setUpdatedAt(Instant.now());
         pendingRepo.save(pending);
-        log.info("[7UP-PS][verify] ref='{}' data.status={} amountPesewas={} currency={}",
-                pending.getReference(), providerStatus,
+        log.info("[7UP-PS][verify] ref='{}' data.status={} gateway_response='{}' priorProviderStatus={} otpPending={} amountPesewas={} currency={}",
+                pending.getReference(), providerStatus, gatewayResponse,
+                priorStatus, otpPending,
                 data == null ? null : PaystackClient.minor(data, "amount"),
                 data == null ? null : PaystackClient.str(data, "currency"));
 
-        var s = providerStatus == null ? "" : providerStatus.trim().toLowerCase();
         if (s.equals("success")) {
             if (PaystackClient.verifyCreditable(body, pending.getAmount(),
                     pending.getReference())) {
@@ -359,34 +404,87 @@ public class PaystackDepositController {
             markFailed(pending, reason);
             return failedShape(pending, reason);
         }
-        if (s.equals("failed") || s.equals("abandoned") || s.equals("reversed")) {
-            var message = data == null ? null
-                    : PaystackClient.str(data, "gateway_response");
-            // Docs: after the 180s window the verify failure reason
-            // is data.message — surface it verbatim when present.
-            if (message == null || message.isBlank())
-                message = data == null ? null : PaystackClient.str(data, "message");
-            if (message == null || message.isBlank())
+        if (s.equals("failed") || s.equals("reversed")) {
+            // Explicit provider failure — terminal at any age, verbatim.
+            var message = firstText(gatewayResponse, dataMessage);
+            if (message == null)
                 message = "Payment failed or was cancelled. No money left your account.";
             markFailed(pending, message);
             return failedShape(pending, message);
         }
-        if (s.equals("send_otp")) {
-            var out = pendingOrExpired(pending);
-            if ("pending".equals(out.get("status"))) {
-                out.put("status", "otp");
-                out.put("message", pending.getDisplayText() != null
-                        ? pending.getDisplayText()
-                        : "Enter the code sent to your phone.");
-            }
-            return out;
+        if (s.equals("abandoned") && !withinExpiryWindow(pending)) {
+            // Abandoned only terminal-fails after the expiry window,
+            // with the provider reason verbatim when present.
+            var message = firstText(gatewayResponse, dataMessage);
+            if (message == null)
+                message = "Payment expired — it was not completed. No money left your account.";
+            markFailed(pending, message);
+            return failedShape(pending, message);
         }
-        // ongoing / pending / pay_offline / unknown: wait.
-        return pendingOrExpired(pending);
+        // abandoned / ongoing / pending / send_otp / pay_offline /
+        // unknown inside the window: not finished yet — wait. A row
+        // wrongly FAILED by the old bug revives here too (webhook /
+        // reconcile path).
+        if ("FAILED".equals(pending.getStatus()) && !reviveIfOtpWindow(pending))
+            return failedShape(pending, pending.getFailureReason() != null
+                    ? pending.getFailureReason()
+                    : "Payment failed or was cancelled. No money left your account.");
+        if (!withinExpiryWindow(pending)) return pendingOrExpired(pending);
+        if (otpPending) {
+            log.info("[7UP-PS][verify] ref='{}' verify {} during OTP window — staying on OTP card, not failing",
+                    pending.getReference(), s);
+            return otpShape(pending, pending.getDisplayText() != null
+                    ? pending.getDisplayText()
+                    : "Enter the code sent to your phone.");
+        }
+        return pendingShape(pending, pending.getDisplayText() != null
+                ? pending.getDisplayText()
+                : "Approve the prompt on your phone.");
+    }
+
+    /** Inside the 360s prompt/OTP window (unknown age counts as inside). */
+    private boolean withinExpiryWindow(PaystackPendingPayment pending) {
+        return pending.getCreatedAt() == null
+                || pending.getCreatedAt().isAfter(Instant.now().minus(EXPIRY_WINDOW));
+    }
+
+    /**
+     * v288 revive: a FAILED row whose provider state was send_otp /
+     * abandoned / ongoing inside the window was killed by the old
+     * verify-abandoned bug, not by an explicit provider failure
+     * (those leave providerStatus failed/reversed/open_url/...).
+     * Restore it to PENDING + send_otp so the code can still submit.
+     */
+    private boolean reviveIfOtpWindow(PaystackPendingPayment pending) {
+        if (!"FAILED".equals(pending.getStatus())) return false;
+        var ps = pending.getProviderStatus() == null ? ""
+                : pending.getProviderStatus().trim().toLowerCase();
+        if (!ps.equals("send_otp") && !ps.equals("abandoned") && !ps.equals("ongoing"))
+            return false;
+        if (!withinExpiryWindow(pending)) return false;
+        log.warn("[7UP-PS][revive] ref='{}' FAILED providerStatus={} inside OTP window — reviving to PENDING/send_otp",
+                pending.getReference(), ps);
+        pending.setStatus("PENDING");
+        pending.setProviderStatus("send_otp");
+        pending.setFailureReason(null);
+        pending.setUpdatedAt(Instant.now());
+        pendingRepo.save(pending);
+        return true;
+    }
+
+    /** First non-blank provider text, verbatim. */
+    private static String firstText(String... values) {
+        for (var v : values)
+            if (v != null && !v.isBlank()) return v;
+        return null;
     }
 
     /** Prompt window passed with no verified success: plain expiry. */
     Map<String, Object> pendingOrExpired(PaystackPendingPayment pending) {
+        if (reviveIfOtpWindow(pending))
+            return otpShape(pending, pending.getDisplayText() != null
+                    ? pending.getDisplayText()
+                    : "Enter the code sent to your phone.");
         if ("FAILED".equals(pending.getStatus()))
             return failedShape(pending, pending.getFailureReason() != null
                     ? pending.getFailureReason()
