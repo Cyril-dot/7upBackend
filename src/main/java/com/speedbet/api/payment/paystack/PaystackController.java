@@ -148,6 +148,13 @@ public class PaystackController {
                 return ResponseEntity.status(400).body("Missing userId in metadata");
             }
 
+            // v287: GHS only — never credit a non-GHS charge as cedis.
+            var currency = data.get("currency") == null ? ""
+                    : data.get("currency").toString();
+            if (!"GHS".equalsIgnoreCase(currency)) {
+                log.warn("[7UP-PS][legacy-webhook] ignoring non-GHS currency='{}'", currency);
+                return ResponseEntity.ok("Ignored");
+            }
             var userId        = UUID.fromString(metadata.get("userId").toString());
             var ref           = data.get("reference").toString();
             var amountPesewas = Long.parseLong(data.get("amount").toString());

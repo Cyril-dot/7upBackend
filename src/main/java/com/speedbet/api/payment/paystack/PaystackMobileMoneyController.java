@@ -64,12 +64,26 @@ public class PaystackMobileMoneyController {
     @Value("${app.platform.min-deposit-amount:1}") private BigDecimal minDeposit;
     @Value("${app.paystack.card-callback-url}")    private String     cardCallbackUrl;
 
+    /**
+     * v287: the legacy paystack-momo / paystack-bank / paystack-card
+     * deposit inits are closed. They charged the env secret key with
+     * no selected-gateway check, no SA keys and (card) a hosted
+     * checkout URL — bypassing selected = active and the direct-push
+     * rule. The only Paystack deposit path is
+     * POST /api/wallet/deposit/paystack/init (PaystackDepositController).
+     * Verify + webhook below stay for in-flight legacy payments.
+     */
+    private void legacyDepositClosed() {
+        throw ApiException.badRequest("Deposits are not live yet.");
+    }
+
     // ─── MoMo: Step 1 ─────────────────────────────────────────────────────────
 
     @PostMapping("/api/wallet/deposit/paystack-momo/init")
     public ResponseEntity<ApiResponse<Map<String, Object>>> initMomoDeposit(
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
+        legacyDepositClosed(); // v287
 
         log.info("[MoMo][init] START — userId='{}'", user.getId());
 
@@ -111,6 +125,7 @@ public class PaystackMobileMoneyController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> submitOtp(
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
+        legacyDepositClosed(); // v287
 
         var otp       = requireNonBlank(req, "otp");
         var reference = requireNonBlank(req, "reference");
@@ -133,6 +148,7 @@ public class PaystackMobileMoneyController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> initBankDeposit(
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
+        legacyDepositClosed(); // v287
 
         log.info("[Bank][init] START — userId='{}'", user.getId());
 
@@ -165,6 +181,7 @@ public class PaystackMobileMoneyController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> submitBankOtp(
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
+        legacyDepositClosed(); // v287
 
         var otp       = requireNonBlank(req, "otp");
         var reference = requireNonBlank(req, "reference");
@@ -178,6 +195,7 @@ public class PaystackMobileMoneyController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> submitBankBirthday(
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
+        legacyDepositClosed(); // v287
 
         var birthday  = validateBirthday(requireNonBlank(req, "birthday"));
         var reference = requireNonBlank(req, "reference");
@@ -200,6 +218,7 @@ public class PaystackMobileMoneyController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> initCardDeposit(
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
+        legacyDepositClosed(); // v287
 
         log.info("[Card][init] START — userId='{}'", user.getId());
         var amount        = extractValidAmount(req, user.getId());
@@ -319,6 +338,14 @@ public class PaystackMobileMoneyController {
                 return ResponseEntity.status(400).body("Missing data");
             }
 
+            // v287: GHS only — a signed non-GHS charge must never
+            // credit cedis at face value.
+            var currency = data.get("currency") == null ? ""
+                    : data.get("currency").toString();
+            if (!"GHS".equalsIgnoreCase(currency)) {
+                log.warn("[Webhook] Ignored non-GHS currency='{}'", currency);
+                return ResponseEntity.ok("Ignored");
+            }
             var channel = String.valueOf(data.get("channel"));
             var ref     = data.get("reference") != null ? data.get("reference").toString() : "";
 

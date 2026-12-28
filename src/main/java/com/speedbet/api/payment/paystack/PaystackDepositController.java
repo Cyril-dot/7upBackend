@@ -87,6 +87,17 @@ public class PaystackDepositController {
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
         gatewayService.requireDepositsEnabled(user);
+        // v287 selected = active: Paystack only starts a deposit when
+        // it is the branch's selected Ghana gateway — never substituted
+        // for another gateway, and no other gateway substitutes for it.
+        // (Status/OTP for an in-flight order stay open if the SA
+        // switches mid-payment, so a paid prompt still credits.)
+        var selectedGh = gatewayService.selectedGhGatewayFor(user);
+        if (!"PAYSTACK".equals(selectedGh)) {
+            log.warn("[7UP-PS][init] rejected userId={} selectedGh={} — not the selected gateway",
+                    user.getId(), selectedGh);
+            throw ApiException.badRequest("Deposits are not live yet.");
+        }
         var amount = extractValidAmount(user, req);
         var network = req.get("network") == null ? ""
                 : req.get("network").toString().trim().toUpperCase();
@@ -192,6 +203,24 @@ public class PaystackDepositController {
             case "pay_offline":
                 return pendingShape(pending, displayText != null ? displayText
                         : "Approve the prompt on your phone.");
+            case "open_url":
+            case "send_pin":
+            case "send_address":
+            case "send_birthday":
+            case "send_phone": {
+                // v287: documented charge states a Ghana MoMo direct
+                // push cannot complete on our page (open_url is a
+                // hosted page — never opened). Fail plainly with the
+                // provider text verbatim instead of hanging to expiry.
+                var message = displayText != null ? displayText
+                        : PaystackClient.providerMessage(res.body());
+                if (message == null || message.isBlank())
+                    message = "Payment could not be completed. No money left your account.";
+                log.warn("[7UP-PS][{}] unsupported data.status={} ref='{}' — failing plainly, no redirect",
+                        tag, s, pending.getReference());
+                markFailed(pending, message);
+                return failedShape(pending, message);
+            }
             default: // pending / ongoing / unknown: wait, never re-charge
                 return pendingShape(pending, displayText != null ? displayText
                         : "Approve the prompt on your phone.");
@@ -333,6 +362,10 @@ public class PaystackDepositController {
         if (s.equals("failed") || s.equals("abandoned") || s.equals("reversed")) {
             var message = data == null ? null
                     : PaystackClient.str(data, "gateway_response");
+            // Docs: after the 180s window the verify failure reason
+            // is data.message — surface it verbatim when present.
+            if (message == null || message.isBlank())
+                message = data == null ? null : PaystackClient.str(data, "message");
             if (message == null || message.isBlank())
                 message = "Payment failed or was cancelled. No money left your account.";
             markFailed(pending, message);
@@ -438,6 +471,13 @@ public class PaystackDepositController {
         var pending = pendingRepo.findByReference(reference).orElse(null);
         if (pending == null) {
             if (REF_PATTERN.matcher(reference).matches()) {
+                // v287: unsigned = rejected even for an unknown order;
+                // signed-but-unknown stays 200 (no credit, no retry storm).
+                if ((xSignature == null || xSignature.isBlank())
+                        && (signingHeader == null || signingHeader.isBlank())) {
+                    log.warn("[7UP-PS][webhook] unsigned unknown reference '{}' — rejected", reference);
+                    return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad signature");
+                }
                 log.warn("[7UP-PS][webhook] unknown reference '{}' — no credit", reference);
                 return ResponseEntity.ok("unknown");
             }

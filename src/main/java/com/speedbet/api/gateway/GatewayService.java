@@ -475,6 +475,17 @@ public class GatewayService {
         return platformDefaultGh();
     }
 
+    /** v287: the Ghana gateway actually selected for this user right
+     *  now — same resolution activeFor() shows the deposit page
+     *  (branch setting healed, else platform default). Deposit inits
+     *  enforce selected = active with this, never a substitute. */
+    public String selectedGhGatewayFor(User user) {
+        var saId = resolveBranchSuperAdmin(user);
+        if (saId.isEmpty()) return platformDefaultGh();
+        var setting = settingRepo.findBySuperAdminId(saId.get()).orElse(null);
+        return setting == null ? platformDefaultGh() : healGh(setting);
+    }
+
     public String healNg(BranchGatewaySetting setting) {
         if (setting != null && ngManualBankRow(setting) != null) return "MANUAL";
         return platformDefaultNg();
