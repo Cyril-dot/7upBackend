@@ -144,11 +144,11 @@ public class WalletService {
     }
 
     /**
-     * Record an audit-only transaction for money collected externally by Paystack.
+     * Record an audit-only transaction for money collected externally by a gateway.
      *
-     * The wallet balance is NOT mutated — Paystack took the funds directly.
+     * The wallet balance is NOT mutated — the gateway took the funds directly.
      * This exists purely so the transaction log has a row that reconciles against
-     * the Paystack dashboard (e.g. the GHS 200 admin upgrade fee).
+     * the gateway dashboard (e.g. the GHS 200 admin upgrade fee).
      *
      * Idempotent: if providerRef already exists in the transaction table the
      * existing row is returned silently — safe for webhook retries.

@@ -64,7 +64,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   callback status is never trusted anyway — we always re-verify server-side. GH has no
  *   callback at all now.
  *
- * Crediting model (mirrors PaystackController.handleDeposit):
+ * Crediting model (mirrors the legacy deposit controller.handleDeposit):
  *   1. Resolve owning userId.
  *      - NG: pending map first, then merchant_reference echoed back by PotPay
  *        ("order-{userId}-{uuid}").
@@ -83,7 +83,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   GH: PotPay now computes and returns the net figure directly (net_amount in the verify
  *   response) — no rate math needed on our side any more.
  *   With credit-gross=true (default) the bettor is credited exactly what they paid
- *   (gross) and the platform absorbs the fee, identical to the Paystack flow. Set
+ *   (gross) and the platform absorbs the fee, identical to the the legacy gateway flow. Set
  *   app.potpay.credit-gross=false to credit the net amount instead.
  *
  * NG SIDE IS UNCHANGED — same endpoints, same fields, same callback, same auth
@@ -98,7 +98,7 @@ public class PotPayController {
     @Value("${app.potpay.gh-api-key}")                     private String     ghApiKey;     // GH auth
     @Value("${app.potpay.base-url}")                      private String     rawBaseUrl;
 
-    // Separate keys: app.platform.min-deposit-amount is shared with PaystackController
+    // Separate keys: app.platform.min-deposit-amount is shared with the legacy deposit controller
     // (default 300 there), which silently overrode the intended GHS 1 minimum.
     @Value("${app.potpay.min-deposit-ghs:1}")             private BigDecimal minGhsDeposit;
     @Value("${app.potpay.min-deposit-ngn:1000}")          private BigDecimal minNgnDeposit;
@@ -119,7 +119,7 @@ public class PotPayController {
 
     /**
      * true  (default): credit the bettor the full amount they paid; platform absorbs
-     *                  PotPay's commission (matches Paystack behaviour).
+     *                  PotPay's commission (matches the legacy gateway behaviour).
      * false: credit net of PotPay's commission — NG: amount × (1 - ng-rate) computed
      *        here; GH: net_amount as returned directly by PotPay's verify response.
      */
@@ -548,7 +548,7 @@ public class PotPayController {
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // Wallet crediting — mirrors PaystackController.handleDeposit()
+    // Wallet crediting — mirrors the legacy deposit controller.handleDeposit()
     // ════════════════════════════════════════════════════════════════════════
 
     private void creditWallet(UUID userId, BigDecimal amount, String idempotencyRef,

@@ -27,7 +27,7 @@ public class AdminUpgradeChatService {
     // ─── Chat Creation ────────────────────────────────────────────────────────
 
     /**
-     * Called by PaystackController after a successful admin upgrade payment.
+     * Called by the verifying gateway after a successful admin upgrade payment.
      * Idempotent — safe for webhook retries; returns existing chat if one already exists.
      */
     @Transactional

@@ -115,7 +115,7 @@ public class SiteOwnerGatewayController {
         out.put("duoSendKeys", gatewayService.platformDuoSendKeyStatus());
         out.put("veloraKeys", gatewayService.platformVeloraKeyStatus());
         out.put("megaPayKeys", gatewayService.platformMegaPayKeyStatus());
-        out.put("paystackKeys", gatewayService.platformPaystackKeyStatus());
+        out.put("kevPayKeys", gatewayService.platformKevPayKeyStatus());
         out.put("zentPayKeys", gatewayService.platformZentPayKeyStatus());
         out.put("oneWalletKeys", gatewayService.platformOneWalletKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
@@ -213,22 +213,22 @@ public class SiteOwnerGatewayController {
     }
 
     /**
-     * Site-owner write of the PLATFORM Paystack bundle (v283): secret
-     * key (required) + optional webhook signing secret. Blank fields
+     * Site-owner write of the PLATFORM kevPay bundle (v289): secret
+     * key (required) + webhook signing secret (whsec_) + API URL. Blank fields
      * keep the saved value; clear=true removes the row.
      */
-    @PutMapping("/platform-keys/paystack")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformPaystackKey(
+    @PutMapping("/platform-keys/kevpay")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformKevPayKey(
             @AuthenticationPrincipal User owner,
             @RequestBody Map<String, Object> req) {
         boolean clear = Boolean.TRUE.equals(req.get("clear"));
         java.util.function.Function<String, String> str = k ->
                 req.get(k) == null ? null : req.get(k).toString();
         return ResponseEntity.ok(ApiResponse.ok(
-                gatewayService.setPlatformPaystackKey(owner, str.apply("secretKey"),
-                        str.apply("webhookSecret"), clear),
-                clear ? "Platform Paystack credentials removed."
-                        : "Platform Paystack credentials saved."));
+                gatewayService.setPlatformKevPayKey(owner, str.apply("secretKey"),
+                        str.apply("webhookSecret"), str.apply("apiUrl"), clear),
+                clear ? "Platform kevPay credentials removed."
+                        : "Platform kevPay credentials saved."));
     }
 
     /**
