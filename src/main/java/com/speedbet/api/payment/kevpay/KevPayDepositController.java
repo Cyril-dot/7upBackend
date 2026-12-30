@@ -192,6 +192,9 @@ public class KevPayDepositController {
         log.info("[7UP-KP][create] ref='{}' intentId='{}' status={} amount={} merchant_amount={} fee_charged_to_customer={}",
                 pending.getReference(), intentId, KevPayClient.statusOf(created.body()),
                 totalPesewas, merchantAmount, feePesewas);
+        log.info("[7UP-KP][create] intent created ref={} httpStatus={} status={} elapsedMs={} (since init request)",
+                maskRef(pending.getReference()), created.status(),
+                KevPayClient.statusOf(created.body()), msSince(initT0));
         if (intentId == null || clientSecret == null) {
             markFailed(pending, "Could not start the payment. Try again.");
             return ResponseEntity.ok(ApiResponse.ok(
@@ -275,6 +278,10 @@ public class KevPayDepositController {
         }
         log.info("[7UP-KP][init] click->prompt answer ref='{}' in {}ms (create+momo, prepare skipped)",
                 pending.getReference(), (System.nanoTime() - initT0) / 1_000_000);
+        log.info("[7UP-KP][momo] prompt answer ref={} httpStatus={} status={} next_action={} elapsedMs={} (waiting for PIN approval / OTP)",
+                maskRef(pending.getReference()), momo.status(),
+                KevPayClient.statusOf(momo.body()),
+                KevPayClient.nextActionType(momo.body()), msSince(initT0));
         return ResponseEntity.ok(ApiResponse.ok(applyMomo(pending, momo, "init")));
     }
 
@@ -408,8 +415,11 @@ public class KevPayDepositController {
             return ResponseEntity.ok(ApiResponse.ok(failedShape(pending,
                     pending.getFailureReason() != null ? pending.getFailureReason()
                             : "Payment failed or was cancelled. No money left your account.")));
+        long otpT0 = System.nanoTime();
         log.info("[7UP-KP][otp] submit ref='{}' intentId='{}' (code not logged)",
                 ref, pending.getProviderIntentId());
+        log.info("[7UP-KP][otp] OTP submitted ref={} (code not logged) — validating",
+                maskRef(ref));
         KevPayClient.CallResult res;
         try {
             res = checkoutCall(pending, HttpMethod.POST, "/validate",
@@ -419,6 +429,9 @@ public class KevPayDepositController {
             return ResponseEntity.ok(ApiResponse.ok(promptShape(pending,
                     "Still confirming your payment. Do not pay again.")));
         }
+        log.info("[7UP-KP][otp] validate answer ref={} httpStatus={} status={} next_action={} elapsedMs={}",
+                maskRef(ref), res.status(), KevPayClient.statusOf(res.body()),
+                KevPayClient.nextActionType(res.body()), msSince(otpT0));
         return ResponseEntity.ok(ApiResponse.ok(applyMomo(pending, res, "otp")));
     }
 
@@ -538,6 +551,8 @@ public class KevPayDepositController {
         pendingRepo.save(pending);
         log.info("[7UP-KP][resume] intent stored ref='{}' intentId='{}' — sending prompt",
                 pending.getReference(), intentId);
+        log.info("[7UP-KP][resume] still-processing recovery: intent stored ref={} — sending momo prompt now",
+                maskRef(pending.getReference()));
         var checkoutBody = Map.<String, Object>of(
                 "phone", pending.getPhoneNumber(),
                 "network", pending.getNetwork());
@@ -565,6 +580,7 @@ public class KevPayDepositController {
                 || pending.getClientSecretEncrypted() == null) {
             return pendingOrExpired(pending);
         }
+        long statusT0 = System.nanoTime();
         KevPayClient.CallResult res;
         try {
             res = checkoutCall(pending, HttpMethod.GET, "", null, "status");
@@ -587,6 +603,10 @@ public class KevPayDepositController {
             }
             return pendingOrExpired(pending);
         }
+        log.info("[7UP-KP][status] check ref={} httpStatus={} status={} next_action={} elapsedMs={}",
+                maskRef(pending.getReference()), res.status(),
+                KevPayClient.statusOf(res.body()),
+                KevPayClient.nextActionType(res.body()), msSince(statusT0));
         return applyCheckoutStatus(pending, res.body());
     }
 
@@ -665,6 +685,7 @@ public class KevPayDepositController {
 
     private Map<String, Object> creditOnce(KevPayPendingPayment pending,
             Map<String, Object> verified) {
+        long creditT0 = System.nanoTime();
         var metadata = new LinkedHashMap<String, Object>();
         metadata.put("provider", "kevpay");
         metadata.put("channel", "mobile_money");
@@ -699,6 +720,10 @@ public class KevPayDepositController {
                 pending.getReference(), pending.getProviderIntentId(),
                 pending.getAmount(), pending.getTotalAmount(),
                 pending.getFeeAmount(), pending.getCredentialSource());
+        log.info("[7UP-KP][credit] credit applied ref={} creditedAmount={} GHS total={} fee={} elapsedMs={}",
+                maskRef(pending.getReference()), pending.getAmount(),
+                pending.getTotalAmount(), pending.getFeeAmount(),
+                msSince(creditT0));
         try {
             referralService.attributeCommission(pending.getUserId(), pending.getAmount());
         } catch (Exception e) {
@@ -723,6 +748,7 @@ public class KevPayDepositController {
     @PostMapping("/api/webhooks/kevpay")
     public ResponseEntity<String> webhook(HttpServletRequest request,
                                           @RequestBody(required = false) String rawBody) {
+        long webhookT0 = System.nanoTime();
         var signature = request.getHeader("X-KevPay-Signature");
         var payload = client.parseQuiet(rawBody);
         var eventId = KevPayClient.str(payload, "id");
@@ -734,6 +760,9 @@ public class KevPayDepositController {
         var sequence = KevPayClient.decimal(payload, "sequence");
         log.info("[7UP-KP][webhook] event={} eventId='{}' ref='{}' intentId='{}' sequence={}",
                 eventType, eventId, reference, intentId, sequence);
+        log.info("[7UP-KP][webhook] received ref={} event={} sequence={} signaturePresent={} elapsedMs={}",
+                maskRef(reference), eventType, sequence,
+                signature != null && !signature.isBlank(), msSince(webhookT0));
         if (signature == null || signature.isBlank())
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad signature");
         if (reference == null && intentId == null) return ResponseEntity.ok("ignored");
@@ -819,6 +848,9 @@ public class KevPayDepositController {
             log.info("[7UP-KP][webhook] verified ref='{}' intentId='{}' outcome='{}'",
                     pending.getReference(), pending.getProviderIntentId(),
                     shape.get("status"));
+            log.info("[7UP-KP][webhook] processed ref={} event={} outcome={} elapsedMs={}",
+                    maskRef(pending.getReference()), eventType,
+                    shape.get("status"), msSince(webhookT0));
             return ResponseEntity.ok("ok");
         } catch (ApiException e) {
             log.error("[7UP-KP][webhook] verification failed ref='{}': {}",
@@ -978,6 +1010,16 @@ public class KevPayDepositController {
                     pending.getReference());
             return null;
         }
+    }
+
+    /** v294: masked reference for logs — suffix only, never full. */
+    private static String maskRef(String ref) {
+        return ref == null || ref.length() < 6 ? "***??????"
+                : "***" + ref.substring(ref.length() - 6);
+    }
+
+    private static long msSince(long t0Nanos) {
+        return (System.nanoTime() - t0Nanos) / 1_000_000;
     }
 
     private static boolean is2xx(int status) {
