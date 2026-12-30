@@ -307,15 +307,16 @@ public class UserService implements UserDetailsService {
         return userRepo.save(user);
     }
 
-    // ─── Admin Upgrade (Paystack-triggered) ───────────────────────────────────
+    // ─── Admin Upgrade (gateway-triggered) ───────────────────────────────────
 
     /**
-     * Promote a USER to ADMIN after their GHS 200 Paystack payment is confirmed.
+     * Promote a USER to ADMIN after their GHS 200 upgrade payment is confirmed by a gateway.
      *
-     * This method is called ONLY by the Paystack webhook (charge.success +
-     * upgradeIntent=admin). It must never be called before payment is verified.
+     * Called by whichever gateway verified the upgrade payment (AkwaPay,
+     * ExpressPay, Korapay, Moolre, NaloPay, ...). Never call it before
+     * payment is verified server-to-server.
      *
-     * No wallet debit happens here — Paystack collected the money externally.
+     * No wallet debit happens here — the gateway collected the money externally.
      * The upgrade fee is recorded as an ADMIN_UPGRADE_FEE audit transaction via
      * WalletService.recordExternalDebit() — no balance is mutated.
      *
@@ -329,15 +330,15 @@ public class UserService implements UserDetailsService {
      *  4. Create 70% referral link + migrate existing 2% referrals
      */
     @Transactional
-    public User upgradeToAdmin(UUID userId, String paystackRef) {
-        log.info("upgradeToAdmin: userId='{}' paystackRef='{}'", userId, paystackRef);
+    public User upgradeToAdmin(UUID userId, String paymentRef) {
+        log.info("upgradeToAdmin: userId='{}' paymentRef='{}'", userId, paymentRef);
 
         var user = getById(userId);
 
         // Idempotency — safe for webhook retries
         if (user.getRole() == UserRole.ADMIN) {
             log.warn("upgradeToAdmin: userId='{}' is already ADMIN — skipping (ref='{}')",
-                    userId, paystackRef);
+                    userId, paymentRef);
             return user;
         }
 
@@ -353,17 +354,17 @@ public class UserService implements UserDetailsService {
         log.info("upgradeToAdmin: userId='{}' promoted to ADMIN", userId);
 
         // Audit trail — record the upgrade fee (no balance mutation;
-        // Paystack collected the money externally)
+        // the gateway collected the money externally)
         walletService.recordExternalDebit(
                 userId,
                 BigDecimal.valueOf(200),
                 TxKind.ADMIN_UPGRADE_FEE,
-                paystackRef,
-                Map.of("reason", "admin_upgrade_fee", "provider", "paystack",
-                        "paystackRef", paystackRef)
+                paymentRef,
+                Map.of("reason", "admin_upgrade_fee", "provider", "gateway",
+                        "paymentRef", paymentRef)
         );
         log.info("upgradeToAdmin: ADMIN_UPGRADE_FEE audit record saved for userId='{}' ref='{}'",
-                userId, paystackRef);
+                userId, paymentRef);
 
         @SuppressWarnings("unused")
         var ignored = referralService.createAdminUpgradeLink(userId);

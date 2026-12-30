@@ -8,7 +8,7 @@ import java.time.Instant;
 /**
  * The PLATFORM (general) gateway secret for one gateway, set by the site
  * owner in the app — no server access needed. One row per gateway name
- * ("DUOSEND", "VELORA", "MEGAPAY", "PAYSTACK", "ONEWALLET", "ZENTPAY"). This is the platform fallback key: it is used
+ * ("DUOSEND", "VELORA", "MEGAPAY", "KEVPAY", "ONEWALLET", "ZENTPAY"). This is the platform fallback key: it is used
  * when a branch has NOT set its own key, and it sits between the branch
  * key and the Railway env key in the resolution order
  * (branch key -> platform DB key -> env key).
@@ -35,7 +35,7 @@ public class PlatformGatewayKey {
     private String secretKeyLast4;
 
     // The second half: the webhook secret that verifies settlement
-    // webhooks (HMAC). Used by the DUOSEND, PAYSTACK and ZENTPAY rows; null for
+    // webhooks (HMAC). Used by the DUOSEND, KEVPAY and ZENTPAY rows; null for
     // other rows. Velora signs its callback with the merchant secret
     // itself, so the VELORA row leaves this null.
     @Column(name = "encrypted_webhook_secret", length = 500)
@@ -56,6 +56,12 @@ public class PlatformGatewayKey {
     // ddl-auto=update adds it safely.
     @Column(name = "key_mode", length = 10)
     private String keyMode;
+
+    // kevPay only (v289): the merchant API host (Dashboard ->
+    // Developers), plain, null = the default host. Nullable column,
+    // so ddl-auto=update adds it safely.
+    @Column(name = "api_url", length = 300)
+    private String apiUrl;
 
     @Column(name = "updated_at")
     private Instant updatedAt;

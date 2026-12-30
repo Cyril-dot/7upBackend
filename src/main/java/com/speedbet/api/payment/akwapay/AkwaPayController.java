@@ -143,14 +143,14 @@ import java.util.UUID;
  * reference (409 → skip).
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * COMMISSION CREDITING — ALIGNED WITH PAYSTACK PATTERN (2026-08-25)
+ * COMMISSION CREDITING — ALIGNED WITH LEGACY PATTERN (2026-08-25)
  * ─────────────────────────────────────────────────────────────────────────────
  *
- * Same rule as PaystackMobileMoneyController.handleDeposit: as soon as the
+ * Same rule as the legacy mobile-money controller.handleDeposit: as soon as the
  * depositing user's wallet is successfully credited, referral commission is
  * attributed unconditionally in the same call — no separate flag, no extra
  * gating condition beyond "the deposit credit succeeded". Commission failure
- * is caught and logged but never rolls back the deposit, matching Paystack.
+ * is caught and logged but never rolls back the deposit, matching the legacy gateway.
  */
 @Slf4j
 @EnableScheduling
@@ -699,7 +699,7 @@ public class AkwaPayController {
     // ─── Private handlers ─────────────────────────────────────────────────────
 
     /**
-     * Matches PaystackMobileMoneyController.handleDeposit exactly:
+     * Matches the legacy mobile-money controller.handleDeposit exactly:
      * 1. Credit the wallet.
      * 2. Immediately, unconditionally attribute referral commission on the
      *    same successful credit — no separate gate, no missing call path.
@@ -725,7 +725,7 @@ public class AkwaPayController {
             log.info("handleDeposit: commission attributed for userId='{}' deposit={} adminRate={}",
                     userId, amount, ADMIN_COMMISSION_RATE);
         } catch (Exception ex) {
-            // Commission failure must NEVER roll back the deposit — matches Paystack.
+            // Commission failure must NEVER roll back the deposit — matches the legacy gateway.
             log.error("handleDeposit: commission attribution failed for userId='{}' — investigate",
                     userId, ex);
         }

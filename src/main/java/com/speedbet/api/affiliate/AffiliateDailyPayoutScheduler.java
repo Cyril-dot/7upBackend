@@ -141,7 +141,7 @@ public class AffiliateDailyPayoutScheduler {
         // Step 3 — Record audit transaction against the user's main wallet.
         //   NOTE: This does NOT change the wallet balance.
         //   It is purely a ledger/audit row so the transaction history shows
-        //   the commission outflow and reconciles against the Paystack/MoMo dashboard.
+        //   the commission outflow and reconciles against the gateway/MoMo dashboard.
         try {
             walletService.recordExternalDebit(
                     userId,

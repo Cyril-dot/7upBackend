@@ -69,7 +69,7 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "PAYSTACK", "ONEWALLET", "ZENTPAY");
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "KEVPAY", "ONEWALLET", "ZENTPAY");
     public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
@@ -145,7 +145,7 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYSTACK, ONEWALLET, ZENTPAY.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, KEVPAY, ONEWALLET, ZENTPAY.");
         return v;
     }
 
@@ -413,8 +413,8 @@ public class GatewayService {
                             || (platformVeloraSecretKey().isPresent()
                                 && platformVeloraDomain().isPresent())
                             || (present(envVeloraSecretKey) && present(envVeloraDomain));
-                case "PAYSTACK":
-                    return paystackCredentialsFor(user).usable();
+                case "KEVPAY":
+                    return kevPayCredentialsFor(user).usable();
                 case "ONEWALLET":
                     return oneWalletCredentialsFor(user).usable();
                 case "ZENTPAY":
@@ -438,11 +438,11 @@ public class GatewayService {
     }
 
     /** Plain not-live reason for the deposit page — no gateway label
-     *  user-side (Paystack / One Wallet / ZentPay keys). */
+     *  user-side (kevPay / One Wallet / ZentPay keys). */
     public String ghGatewayNotLiveReason(User user, String gh) {
         try {
-            if ("PAYSTACK".equals(gh)) {
-                if (!paystackCredentialsFor(user).usable())
+            if ("KEVPAY".equals(gh)) {
+                if (!kevPayCredentialsFor(user).usable())
                     return "Deposits are not live yet.";
                 return null;
             }
@@ -1824,23 +1824,66 @@ public class GatewayService {
         return out;
     }
 
-    // ─── Paystack credentials (v283) ───────────────────────────────────
-    // Ghana MoMo direct push. One secret key (sk_test_.../sk_live_...)
-    // is required; the webhook signing secret (whsec_...) is optional
-    // (x-paystack-signature verifies with the secret key itself).
-    // Branch bundle (SA-set) else platform bundle (owner-set) — the
-    // bundle stays coherent: a branch secret never mixes with the
-    // platform webhook secret. No env fallback for the gateway rail:
-    // keys are panel-set. Encrypted at rest; status masked only.
+    // ─── kevPay credentials (v289) ───────────────────────────────────
+    // Ghana MoMo direct push. Secret key (sk_test_.../sk_live_...)
+    // required; webhook signing secret (whsec_...) verifies
+    // X-KevPay-Signature; API URL is the merchant host (Dashboard ->
+    // Developers), default below. Branch bundle (SA-set) else
+    // platform bundle (owner-set) — coherent: a branch secret never
+    // mixes with the platform webhook secret or API URL. No env
+    // fallback: panel-set. Secrets encrypted at rest; status masked.
 
-    public record PaystackCredentials(String secretKey, String webhookSecret,
-            String source) {
+    public static final String KEVPAY_DEFAULT_API_URL =
+            "https://fastpayapi.onrender.com";
+    public static final String KEVPAY_WEBHOOK_URL =
+            "https://sevenupbackend-v59c.onrender.com/api/webhooks/kevpay";
+
+    public record KevPayCredentials(String secretKey, String webhookSecret,
+            String apiUrl, String source) {
         public boolean usable() {
             return secretKey != null && !secretKey.isBlank();
         }
         public String mode() {
-            return paystackMode(secretKey);
+            return kevPayMode(secretKey);
         }
+        /** Effective API host — never null, no trailing slash, no /v1. */
+        public String apiUrl() {
+            var v = normalizeKevPayApiUrl(apiUrl);
+            return v == null ? KEVPAY_DEFAULT_API_URL : v;
+        }
+    }
+
+    /**
+     * Normalizes a saved kevPay API URL: trims, drops a trailing
+     * slash and a trailing /v1 (calls append /v1 themselves).
+     * Returns null for blank or non-https (http allowed only for
+     * localhost) so a bad saved value falls back to the default
+     * host instead of breaking deposits.
+     */
+    public static String normalizeKevPayApiUrl(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        var v = raw.trim();
+        while (v.endsWith("/")) v = v.substring(0, v.length() - 1);
+        if (v.endsWith("/v1")) v = v.substring(0, v.length() - 3);
+        while (v.endsWith("/")) v = v.substring(0, v.length() - 1);
+        var lower = v.toLowerCase();
+        boolean https = lower.startsWith("https://") && v.length() > 8;
+        boolean localHttp = lower.startsWith("http://localhost")
+                || lower.startsWith("http://127.0.0.1");
+        if (!https && !localHttp) return null;
+        if (v.contains(" ") || v.contains("?") || v.contains("#")) return null;
+        return v;
+    }
+
+    /** Panel write validation: blank = keep/default, else must normalize. */
+    private static String optKevPayApiUrl(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        var v = normalizeKevPayApiUrl(raw);
+        if (v == null) {
+            throw ApiException.badRequest(
+                    "kevPay API URL must be an https host like https://fastpayapi.onrender.com — copy it from Dashboard, Developers, or leave it blank for the default.");
+        }
+        return v;
     }
 
     private static String last4(String v) {
@@ -1868,7 +1911,7 @@ public class GatewayService {
     }
 
     /** test | live from the sk_test_ / sk_live_ prefix, else null. */
-    public static String paystackMode(String secretKey) {
+    public static String kevPayMode(String secretKey) {
         if (secretKey == null) return null;
         var v = secretKey.trim();
         if (v.startsWith("sk_test_") && v.length() > 8) return "test";
@@ -1876,45 +1919,49 @@ public class GatewayService {
         return null;
     }
 
-    private static String requirePaystackSecret(String raw) {
+    private static String requireKevPaySecret(String raw) {
         var v = raw == null ? "" : raw.trim();
-        if (paystackMode(v) == null) {
+        if (kevPayMode(v) == null) {
             throw ApiException.badRequest(
-                    "Paystack secret key must start with sk_test_ or sk_live_ — paste the secret key from Paystack.");
+                    "kevPay secret key must start with sk_test_ or sk_live_ — paste the secret key from kevPay.");
         }
         return v;
     }
 
     /** Optional webhook signing secret; blank = leave as-is. */
-    private static String optPaystackWebhookSecret(String raw) {
+    private static String optKevPayWebhookSecret(String raw) {
         if (raw == null || raw.isBlank()) return null;
         var v = raw.trim();
         if (!v.startsWith("whsec_") || v.length() <= 6) {
             throw ApiException.badRequest(
-                    "Paystack webhook secret must start with whsec_ — paste it from the Paystack webhook settings, or leave it blank.");
+                    "kevPay webhook secret must start with whsec_ — paste it from the kevPay webhook settings, or leave it blank.");
         }
         return v;
     }
 
-    /** Masked branch Paystack status — set/unset + last4 + source only. */
-    public Map<String, Object> paystackKeyStatus(UUID saId) {
+    /** Masked branch kevPay status — set/unset + last4 + source only. */
+    public Map<String, Object> kevPayKeyStatus(UUID saId) {
         var s = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
-        boolean sec = s != null && present(s.getGhPaystackSecretKey());
-        boolean wh = s != null && present(s.getGhPaystackWebhookSecret());
+        boolean sec = s != null && present(s.getGhKevPaySecretKey());
+        boolean wh = s != null && present(s.getGhKevPayWebhookSecret());
         var out = new LinkedHashMap<String, Object>();
         out.put("secretKeySet", sec);
-        out.put("secretKeyLast4", sec ? s.getGhPaystackSecretKeyLast4() : null);
+        out.put("secretKeyLast4", sec ? s.getGhKevPaySecretKeyLast4() : null);
         out.put("webhookSecretSet", wh);
-        out.put("webhookSecretLast4", wh ? s.getGhPaystackWebhookSecretLast4() : null);
+        out.put("webhookSecretLast4", wh ? s.getGhKevPayWebhookSecretLast4() : null);
         out.put("source", sec ? "branch"
-                : (platformPaystackCredentials().usable() ? "platform" : "none"));
+                : (platformKevPayCredentials().usable() ? "platform" : "none"));
         out.put("usable", sec);
+        var eff = kevPayCredentialsForBranch(saId);
+        out.put("apiUrl", eff.apiUrl());
+        out.put("mode", eff.mode());
+        out.put("webhookUrl", KEVPAY_WEBHOOK_URL);
         return out;
     }
 
-    /** Masked platform Paystack status — set/unset + last4 + source only. */
-    public Map<String, Object> platformPaystackKeyStatus() {
-        var row = platformKeyRepo.findById("PAYSTACK").orElse(null);
+    /** Masked platform kevPay status — set/unset + last4 + source only. */
+    public Map<String, Object> platformKevPayKeyStatus() {
+        var row = platformKeyRepo.findById("KEVPAY").orElse(null);
         boolean sec = row != null && present(row.getEncryptedSecretKey());
         boolean wh = row != null && present(row.getEncryptedWebhookSecret());
         var out = new LinkedHashMap<String, Object>();
@@ -1924,49 +1971,56 @@ public class GatewayService {
         out.put("webhookSecretLast4", wh ? row.getWebhookSecretLast4() : null);
         out.put("source", sec ? "platform" : "none");
         out.put("usable", sec);
+        var eff = platformKevPayCredentials();
+        out.put("apiUrl", eff.apiUrl());
+        out.put("mode", eff.mode());
+        out.put("webhookUrl", KEVPAY_WEBHOOK_URL);
         return out;
     }
 
     /**
-     * SA write of their branch Paystack bundle. Blank fields keep the
+     * SA write of their branch kevPay bundle. Blank fields keep the
      * saved value (so the webhook secret can be added on its own);
      * clear=true wipes the whole branch bundle back to platform.
      */
     @Transactional
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
-    public Map<String, Object> setPaystackKeys(User sa, String secretKey,
-            String webhookSecret, boolean clear) {
+    public Map<String, Object> setKevPayKeys(User sa, String secretKey,
+            String webhookSecret, String apiUrl, boolean clear) {
         if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
-            throw ApiException.forbidden("Only a super admin can set Paystack credentials for their branch.");
+            throw ApiException.forbidden("Only a super admin can set kevPay credentials for their branch.");
         }
         var setting = settingRepo.findBySuperAdminId(sa.getId())
                 .orElseGet(() -> BranchGatewaySetting.builder()
                         .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
-        var before = paystackKeyStatus(sa.getId());
+        var before = kevPayKeyStatus(sa.getId());
         if (clear) {
-            setting.setGhPaystackSecretKey(null); setting.setGhPaystackSecretKeyLast4(null);
-            setting.setGhPaystackWebhookSecret(null); setting.setGhPaystackWebhookSecretLast4(null);
+            setting.setGhKevPaySecretKey(null); setting.setGhKevPaySecretKeyLast4(null);
+            setting.setGhKevPayWebhookSecret(null); setting.setGhKevPayWebhookSecretLast4(null);
+            setting.setGhKevpayApiUrl(null);
         } else {
             if (present(secretKey)) {
-                var v = requirePaystackSecret(secretKey);
-                setting.setGhPaystackSecretKey(encryptOrThrow(v));
-                setting.setGhPaystackSecretKeyLast4(last4(v));
+                var v = requireKevPaySecret(secretKey);
+                setting.setGhKevPaySecretKey(encryptOrThrow(v));
+                setting.setGhKevPaySecretKeyLast4(last4(v));
             }
-            var wh = optPaystackWebhookSecret(webhookSecret);
+            var wh = optKevPayWebhookSecret(webhookSecret);
             if (wh != null) {
-                setting.setGhPaystackWebhookSecret(encryptOrThrow(wh));
-                setting.setGhPaystackWebhookSecretLast4(last4(wh));
+                setting.setGhKevPayWebhookSecret(encryptOrThrow(wh));
+                setting.setGhKevPayWebhookSecretLast4(last4(wh));
             }
-            if (!present(setting.getGhPaystackSecretKey())) {
+            var url = optKevPayApiUrl(apiUrl);
+            if (url != null) setting.setGhKevpayApiUrl(url);
+            if (!present(setting.getGhKevPaySecretKey())) {
                 throw ApiException.badRequest(
-                        "Paste the Paystack secret key, or use Use platform.");
+                        "Paste the kevPay secret key, or use Use platform.");
             }
         }
         setting.setUpdatedBy(sa.getId());
         setting.setUpdatedAt(Instant.now());
         var saved = settingRepo.save(setting);
-        var after = paystackKeyStatus(sa.getId());
-        auditService.log(sa.getId(), "SET_PAYSTACK_KEYS", "branch_gateway_settings", saved.getId(),
+        var after = kevPayKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "SET_KEVPAY_KEYS", "branch_gateway_settings", saved.getId(),
                 Map.of("secretKeySet", before.get("secretKeySet"),
                         "webhookSecretSet", before.get("webhookSecretSet")),
                 Map.of("secretKeySet", after.get("secretKeySet"),
@@ -1974,38 +2028,40 @@ public class GatewayService {
         return after;
     }
 
-    /** Owner write of the platform Paystack bundle. Same blank/clear rules. */
+    /** Owner write of the platform kevPay bundle. Same blank/clear rules. */
     @Transactional
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
-    public Map<String, Object> setPlatformPaystackKey(User owner, String secretKey,
-            String webhookSecret, boolean clear) {
+    public Map<String, Object> setPlatformKevPayKey(User owner, String secretKey,
+            String webhookSecret, String apiUrl, boolean clear) {
         if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
-            throw ApiException.forbidden("Only the site owner can set the platform Paystack credentials.");
+            throw ApiException.forbidden("Only the site owner can set the platform kevPay credentials.");
         }
-        var before = platformPaystackKeyStatus();
+        var before = platformKevPayKeyStatus();
         if (clear) {
-            platformKeyRepo.deleteById("PAYSTACK");
+            platformKeyRepo.deleteById("KEVPAY");
         } else {
-            var row = platformKeyRepo.findById("PAYSTACK")
-                    .orElseGet(() -> PlatformGatewayKey.builder().gateway("PAYSTACK").build());
+            var row = platformKeyRepo.findById("KEVPAY")
+                    .orElseGet(() -> PlatformGatewayKey.builder().gateway("KEVPAY").build());
             if (present(secretKey)) {
-                var v = requirePaystackSecret(secretKey);
+                var v = requireKevPaySecret(secretKey);
                 row.setEncryptedSecretKey(encryptOrThrow(v));
                 row.setSecretKeyLast4(last4(v));
             }
-            var wh = optPaystackWebhookSecret(webhookSecret);
+            var wh = optKevPayWebhookSecret(webhookSecret);
             if (wh != null) {
                 row.setEncryptedWebhookSecret(encryptOrThrow(wh));
                 row.setWebhookSecretLast4(last4(wh));
             }
+            var url = optKevPayApiUrl(apiUrl);
+            if (url != null) row.setApiUrl(url);
             if (!present(row.getEncryptedSecretKey())) {
-                throw ApiException.badRequest("Paste the Paystack secret key, or use Remove.");
+                throw ApiException.badRequest("Paste the kevPay secret key, or use Remove.");
             }
             row.setUpdatedAt(Instant.now());
             platformKeyRepo.save(row);
         }
-        var after = platformPaystackKeyStatus();
-        auditService.log(owner.getId(), "SET_PLATFORM_PAYSTACK_KEYS", "platform_gateway_keys", null,
+        var after = platformKevPayKeyStatus();
+        auditService.log(owner.getId(), "SET_PLATFORM_KEVPAY_KEYS", "platform_gateway_keys", null,
                 Map.of("secretKeySet", before.get("secretKeySet"),
                         "webhookSecretSet", before.get("webhookSecretSet")),
                 Map.of("secretKeySet", after.get("secretKeySet"),
@@ -2013,36 +2069,43 @@ public class GatewayService {
         return after;
     }
 
-    /** Resolved Paystack bundle for a branch (branch wins, else platform). */
-    public PaystackCredentials paystackCredentialsForBranch(UUID saId) {
+    /** Resolved kevPay bundle for a branch (branch wins, else platform).
+     *  The API URL rides with its own bundle; blank = default host. */
+    public KevPayCredentials kevPayCredentialsForBranch(UUID saId) {
         var s = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
-        String branchSecret = s == null ? null : decryptOrNull(s.getGhPaystackSecretKey());
-        if (present(branchSecret) && paystackMode(branchSecret) != null) {
-            return new PaystackCredentials(branchSecret,
-                    decryptOrNull(s.getGhPaystackWebhookSecret()), "branch");
+        String branchSecret = s == null ? null : decryptOrNull(s.getGhKevPaySecretKey());
+        if (present(branchSecret) && kevPayMode(branchSecret) != null) {
+            return new KevPayCredentials(branchSecret,
+                    decryptOrNull(s.getGhKevPayWebhookSecret()),
+                    s.getGhKevpayApiUrl(), "branch");
         }
-        var row = platformKeyRepo.findById("PAYSTACK").orElse(null);
+        var row = platformKeyRepo.findById("KEVPAY").orElse(null);
         String platformSecret = row == null ? null : decryptOrNull(row.getEncryptedSecretKey());
-        if (present(platformSecret) && paystackMode(platformSecret) != null) {
-            return new PaystackCredentials(platformSecret,
-                    decryptOrNull(row.getEncryptedWebhookSecret()), "platform");
+        if (present(platformSecret) && kevPayMode(platformSecret) != null) {
+            return new KevPayCredentials(platformSecret,
+                    decryptOrNull(row.getEncryptedWebhookSecret()),
+                    row.getApiUrl(), "platform");
         }
-        return new PaystackCredentials(null, null, "none");
+        // Not usable, but still surface a saved API URL for the panel.
+        var savedUrl = s != null && present(s.getGhKevpayApiUrl())
+                ? s.getGhKevpayApiUrl()
+                : (row == null ? null : row.getApiUrl());
+        return new KevPayCredentials(null, null, savedUrl, "none");
     }
 
-    public PaystackCredentials paystackCredentialsFor(User user) {
+    public KevPayCredentials kevPayCredentialsFor(User user) {
         var saId = user == null ? Optional.<UUID>empty() : resolveBranchSuperAdmin(user);
-        return paystackCredentialsForBranch(saId.orElse(null));
+        return kevPayCredentialsForBranch(saId.orElse(null));
     }
 
-    public PaystackCredentials paystackCredentialsForUserId(UUID userId) {
+    public KevPayCredentials kevPayCredentialsForUserId(UUID userId) {
         var saId = resolveBranchSuperAdminId(userId);
-        return paystackCredentialsForBranch(saId.orElse(null));
+        return kevPayCredentialsForBranch(saId.orElse(null));
     }
 
     /** Platform-only bundle (owner Test connection). */
-    public PaystackCredentials platformPaystackCredentials() {
-        return paystackCredentialsForBranch(null);
+    public KevPayCredentials platformKevPayCredentials() {
+        return kevPayCredentialsForBranch(null);
     }
 
     public Optional<UUID> resolveBranchSuperAdminId(UUID userId) {

@@ -10,14 +10,14 @@ import java.util.UUID;
  * Four structurally different sources map into this one shape:
  *   - BankDeposit    (Nigeria, NGN, admin-reviewed)
  *   - BinanceDeposit  (Ghana-resident depositors, GHS, admin-reviewed)
- *   - Transaction     (Paystack, GHS, instant/webhook-credited)
+ *   - Transaction     (gateway deposits, GHS, instant/webhook-credited)
  *   - Transaction     (Moolre, GHS, instant/webhook-credited)
  */
 public record AdminDepositDTO(
         UUID id,
         UUID userId,
         String country,   // "NIGERIA" | "GHANA"
-        String provider,  // "bank_transfer" | "binance" | "paystack" | "moolre"
+        String provider,  // "bank_transfer" | "binance" | "gateway" | "moolre"
         BigDecimal amount,
         String currency,  // "NGN" | "GHS"
         String status,    // PENDING/APPROVED/REJECTED for reviewed types, "COMPLETED" for instant Transaction-based ones

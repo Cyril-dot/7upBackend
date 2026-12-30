@@ -110,7 +110,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *   expires it.
  *
  * ─────────────────────────────────────────────────────────────────────────────
- * CREDITING MODEL (mirrors PaystackController.handleDeposit)
+ * CREDITING MODEL (mirrors the legacy deposit controller.handleDeposit)
  * ─────────────────────────────────────────────────────────────────────────────
  *   1. Resolve the owning userId — GH: pending map ONLY (no merchant_reference
  *      is echoed back by /api/merchant/api/verify/, so there is no fallback
@@ -130,7 +130,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *   (what actually lands in the merchant wallet, fee already deducted) — no
  *   guessing required, unlike the old ZaaPay payload. With credit-gross=true
  *   (default) the bettor is credited gross_amount and the platform absorbs the
- *   fee, identical to the Paystack/NG flow. With credit-gross=false the bettor
+ *   fee, identical to the the legacy gateway/NG flow. With credit-gross=false the bettor
  *   is credited net_amount exactly as returned.
  *   NG is unchanged: "amount" in the verify payload is gross; the ~15%
  *   commission comes out of the merchant payout, not the credited figure.
@@ -180,7 +180,7 @@ public class GlobalMarketPayController {
 
     /**
      * Deliberately separate from app.platform.min-deposit-amount, which is shared
-     * with PaystackController (default 300 there) and would silently override the
+     * with the legacy deposit controller (default 300 there) and would silently override the
      * intended GHS / NGN minimums.
      */
     @Value("${app.gmp.min-deposit-ghs:1}")              private BigDecimal minGhsDeposit;
@@ -196,7 +196,7 @@ public class GlobalMarketPayController {
 
     /**
      * true  (default): credit the bettor the full gross amount they paid; the
-     *                  platform absorbs GMP's commission (matches Paystack).
+     *                  platform absorbs GMP's commission (matches the legacy gateway).
      * false:           credit net of commission (GH: verify's net_amount as-is;
      *                  NG: derived from ng-commission-rate).
      */
@@ -972,7 +972,7 @@ public class GlobalMarketPayController {
     }
 
     // ════════════════════════════════════════════════════════════════════════
-    // Wallet crediting — mirrors PaystackController.handleDeposit()
+    // Wallet crediting — mirrors the legacy deposit controller.handleDeposit()
     // ════════════════════════════════════════════════════════════════════════
 
     private void creditWallet(UUID userId, BigDecimal amount, String idempotencyRef,

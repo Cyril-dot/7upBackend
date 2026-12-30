@@ -54,8 +54,8 @@ public class SuperAdminGatewayController {
         out.put("duoSendKeys", gatewayService.duoSendKeyStatus(actor.getId()));
         out.put("veloraKeys", gatewayService.veloraKeyStatus(actor.getId()));
         out.put("megaPayKeys", gatewayService.megaPayKeyStatus(actor.getId()));
-        out.put("paystackKeys", gatewayService.paystackKeyStatus(actor.getId()));
-        out.put("paystackPlatformKeys", gatewayService.platformPaystackKeyStatus());
+        out.put("kevPayKeys", gatewayService.kevPayKeyStatus(actor.getId()));
+        out.put("kevPayPlatformKeys", gatewayService.platformKevPayKeyStatus());
         out.put("zentPayKeys", gatewayService.zentPayKeyStatus(actor.getId()));
         out.put("zentPayPlatformKeys", gatewayService.platformZentPayKeyStatus());
         out.put("oneWalletKeys", gatewayService.oneWalletKeyStatus(actor.getId()));
@@ -210,24 +210,24 @@ public class SuperAdminGatewayController {
     }
 
     /**
-     * Direct set of the branch's OWN Paystack bundle (v283): secret
-     * key (required) + optional webhook signing secret. Blank fields
+     * Direct set of the branch's OWN kevPay bundle (v289): secret
+     * key (required) + webhook signing secret (whsec_) + API URL. Blank fields
      * keep the saved value; clear=true wipes back to platform.
      * Stored encrypted, never returned.
      */
-    @PutMapping("/paystack-keys")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> setPaystackKeys(
+    @PutMapping("/kevpay-keys")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setKevPayKeys(
             @AuthenticationPrincipal User actor,
             @RequestBody Map<String, Object> req) {
         requireSuperAdmin(actor);
         boolean clear = Boolean.TRUE.equals(req.get("clear"));
         java.util.function.Function<String, String> str = k ->
                 req.get(k) == null ? null : req.get(k).toString();
-        var saved = gatewayService.setPaystackKeys(actor, str.apply("secretKey"),
-                str.apply("webhookSecret"), clear);
+        var saved = gatewayService.setKevPayKeys(actor, str.apply("secretKey"),
+                str.apply("webhookSecret"), str.apply("apiUrl"), clear);
         return ResponseEntity.ok(ApiResponse.ok(saved,
-                clear ? "Your own Paystack credentials were removed. Ghana deposits on your branch now use the platform credentials."
-                        : "Your own Paystack credentials were saved."));
+                clear ? "Your own kevPay credentials were removed. Ghana deposits on your branch now use the platform credentials."
+                        : "Your own kevPay credentials were saved."));
     }
 
     /**

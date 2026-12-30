@@ -34,7 +34,7 @@ public class BranchGatewaySetting {
     @Column(name = "super_admin_id", nullable = false, unique = true)
     private UUID superAdminId;
 
-    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, PAYSTACK, ONEWALLET, ZENTPAY. */
+    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, KEVPAY, ONEWALLET, ZENTPAY. */
     @Column(name = "gh_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ghGateway = "AKWAPAY";
@@ -216,23 +216,29 @@ public class BranchGatewaySetting {
     @Column(name = "gh_megapay_key_mode", length = 10)
     private String ghMegapayKeyMode;
 
-    // ── Ghana: this branch's OWN Paystack credentials (v283) ───────────
+    // ── Ghana: this branch's OWN kevPay credentials (v289) ───────────
     // Encrypted with GatewaySecretCrypto (server env GATEWAY_KEY_SECRET).
     // Secret key (sk_test_.../sk_live_...) is required for the MoMo
-    // direct push; the webhook signing secret (whsec_...) is optional.
-    // Blank = fall back to the platform bundle. Nullable columns only,
-    // ddl-auto=update adds them safely; old columns orphaned, no SQL.
-    @Column(name = "gh_paystack_secret_key", length = 500)
-    private String ghPaystackSecretKey;
+    // direct push; the webhook signing secret (whsec_...) verifies
+    // X-KevPay-Signature; the API URL is the merchant's kevPay host
+    // (Dashboard -> Developers), plain (not a secret), blank = the
+    // platform/default host. Blank bundle = platform bundle. Nullable
+    // columns only, ddl-auto=update adds them safely; the removed
+    // gateway's old columns stay orphaned in the DB, no SQL.
+    @Column(name = "gh_kevpay_secret_key", length = 500)
+    private String ghKevPaySecretKey;
 
-    @Column(name = "gh_paystack_secret_key_last4", length = 10)
-    private String ghPaystackSecretKeyLast4;
+    @Column(name = "gh_kevpay_secret_key_last4", length = 10)
+    private String ghKevPaySecretKeyLast4;
 
-    @Column(name = "gh_paystack_webhook_secret", length = 500)
-    private String ghPaystackWebhookSecret;
+    @Column(name = "gh_kevpay_webhook_secret", length = 500)
+    private String ghKevPayWebhookSecret;
 
-    @Column(name = "gh_paystack_webhook_secret_last4", length = 10)
-    private String ghPaystackWebhookSecretLast4;
+    @Column(name = "gh_kevpay_webhook_secret_last4", length = 10)
+    private String ghKevPayWebhookSecretLast4;
+
+    @Column(name = "gh_kevpay_api_url", length = 300)
+    private String ghKevpayApiUrl;
 
     // ── Ghana: this branch's OWN ZentPay credentials (v284) ───────────
     // Encrypted with GatewaySecretCrypto (server env GATEWAY_KEY_SECRET).

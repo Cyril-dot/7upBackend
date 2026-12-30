@@ -52,15 +52,15 @@ import java.util.UUID;
  *                              on the customer's handset).
  *   NALOPAY CHECKOUT API V1  — hosted checkout page for Card and Bank.
  *
- * Structured to mirror {@code PaystackController} and
- * {@code PaystackMobileMoneyController} — same init → callback → credit →
+ * Structured to mirror {@code the legacy deposit controller} and
+ * {@code the legacy mobile-money controller} — same init → callback → credit →
  * attribute-commission pipeline, same idempotency-by-reference, same
  * "commission failure never blocks a deposit" rule, same admin-upgrade handler.
  *
- * ══ How NALOPAY differs from Paystack ══════════════════════════════════════
+ * ══ How NALOPAY differs from the legacy gateway ══════════════════════════════════════
  *
  *  1. TWO-STEP AUTH, SHORT-LIVED TOKEN.
- *     Paystack uses a static bearer secret key. NALOPAY requires a JWT minted
+ *     the legacy gateway uses a static bearer secret key. NALOPAY requires a JWT minted
  *     from a Basic Auth credential, and that JWT lives ~15 minutes
  *     (exp - iat = 900s on every observed token). {@link #currentToken()}
  *     caches it and refreshes 60s before expiry.
@@ -73,8 +73,8 @@ import java.util.UUID;
  *  2. REQUESTS ARE SIGNED, CALLBACKS ARE NOT.
  *     Every charge carries a {@code trans_hash} = HMAC-SHA256 over concatenated
  *     fields. But the inbound callback has no signature at all — the exact
- *     inverse of Paystack, which signs the webhook and not the request.
- *     Our replacement for {@code x-paystack-signature} is a shared secret in
+ *     inverse of the legacy gateway, which signs the webhook and not the request.
+ *     Our replacement for {@code the legacy signature header} is a shared secret in
  *     the callback URL path, since we control that URL (it ships on every
  *     charge as {@code callback} / {@code callback_url}).
  *
@@ -94,7 +94,7 @@ import java.util.UUID;
  *     inside the metadata for cross-referencing in support tickets.
  *
  *  5. AMOUNTS ARE CEDIS, NOT PESEWAS.
- *     Paystack wants integer pesewas (GHS 1.00 → 100). NALOPAY wants a decimal
+ *     the legacy gateway wants integer pesewas (GHS 1.00 → 100). NALOPAY wants a decimal
  *     cedi amount (GHS 1.00 → 1.00).
  *
  * ── Mobile Money flow ──────────────────────────────────────────────────────
@@ -118,7 +118,7 @@ import java.util.UUID;
  *   Step 2 — POST /checkout/session/  → 201, data.checkout_url (1800s TTL)
  *   Step 3 — Callback, same handler as MoMo
  *
- * NALOPAY networks: MTN | AT | TELECEL   (note: NOT Paystack's mtn/atl/vod)
+ * NALOPAY networks: MTN | AT | TELECEL   (note: NOT the legacy gateway's mtn/atl/vod)
  * Amount unit: cedis, 2 dp.
  *
  * ⚠ ATTRIBUTION DEPENDS ENTIRELY ON METADATA ROUND-TRIPPING.
@@ -152,7 +152,7 @@ public class NaloPayController {
 
     private static final String SERVICE_MOMO = "MOMO_TRANSACTION";
 
-    /** NALOPAY network codes. Distinct from Paystack's mtn/atl/vod. */
+    /** NALOPAY network codes. Distinct from the legacy gateway's mtn/atl/vod. */
     private static final Set<String> VALID_NETWORKS = Set.of("MTN", "AT", "TELECEL");
 
     /** Ghana network prefixes — early mismatch warnings only, never a hard block. */
@@ -217,7 +217,7 @@ public class NaloPayController {
     /** Public base of our callback endpoint, WITHOUT the token. */
     @Value("${app.nalopay.callback-base-url}")   private String callbackBaseUrl;
 
-    /** Shared secret in the callback path — our stand-in for Paystack's HMAC header. */
+    /** Shared secret in the callback path — our stand-in for the legacy gateway's HMAC header. */
     @Value("${app.nalopay.callback-token}")      private String callbackToken;
 
     /** Optional comma-separated IP allowlist for the callback. Empty = allow all. */
@@ -318,7 +318,7 @@ public class NaloPayController {
      *
      * GHS 200 upgrade fee over MoMo. The intent marker in the metadata is what
      * routes the callback to {@link #handleAdminUpgrade} instead of
-     * {@link #handleDeposit} — the direct equivalent of Paystack's
+     * {@link #handleDeposit} — the direct equivalent of the legacy gateway's
      * {@code metadata.upgradeIntent}.
      *
      * Body: { phone, network }
@@ -533,7 +533,7 @@ public class NaloPayController {
     }
 
     // ══════════════════════════════════════════════════════════════════════════
-    //  Private handlers — identical semantics to PaystackController
+    //  Private handlers — identical semantics to the legacy deposit controller
     // ══════════════════════════════════════════════════════════════════════════
 
     /**
@@ -796,7 +796,7 @@ public class NaloPayController {
 
     /**
      * The metadata block that must survive the round trip. This is NALOPAY's
-     * equivalent of Paystack's {@code metadata} map, and attribution depends on
+     * equivalent of the legacy gateway's {@code metadata} map, and attribution depends on
      * it entirely — see the class-level warning.
      *
      *   userId — who to credit
@@ -922,7 +922,7 @@ public class NaloPayController {
      *
      * Resilience:
      *   - Times out after 20 seconds so the caller thread is never held indefinitely.
-     *     (Longer than the Paystack timeout: NALOPAY reaches the telco's mobile-money
+     *     (Longer than the the legacy gateway timeout: NALOPAY reaches the telco's mobile-money
      *     switch synchronously before it can answer.)
      *   - Retries up to 2 times on transient network errors. Retries do NOT fire on
      *     NALOPAY 4xx/5xx — those are mapped to RuntimeException by the onStatus
@@ -1164,7 +1164,7 @@ public class NaloPayController {
 
         var network = raw.toString().trim().toUpperCase(Locale.ROOT);
 
-        // Paystack/legacy aliases → NALOPAY codes
+        // the legacy gateway/legacy aliases → NALOPAY codes
         switch (network) {
             case "AIRTELTIGO", "AIRTEL", "TIGO", "ATL" -> {
                 log.info("[extractValidNetwork] Mapping '{}' → AT", raw);

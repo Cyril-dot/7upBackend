@@ -103,7 +103,7 @@ public class ExpressPayController {
 
     /**
      * Transactions we've submitted to expressPay but not yet confirmed, keyed
-     * by our own order-id. expressPay has no metadata field like Paystack, so
+     * by our own order-id. expressPay has no metadata field like the legacy gateway, so
      * we track userId/amount/intent ourselves here.
      *
      * NOTE: this is in-memory for illustration only. In production this must
@@ -157,7 +157,7 @@ public class ExpressPayController {
      * Verify a deposit after the user returns from expressPay's hosted checkout.
      *
      * WHY THIS EXISTS: expressPay's post-url webhook is not always delivered
-     * (unlike Paystack's reliable, signed webhook). So rather than depend solely
+     * (unlike the legacy gateway's reliable, signed webhook). So rather than depend solely
      * on the webhook to credit, the frontend stores { token, orderId } before
      * redirecting to checkout, and calls this endpoint when the user lands back
      * on the wallet page. This confirms the payment authoritatively via query.php
@@ -378,7 +378,7 @@ public class ExpressPayController {
 
     /**
      * expressPay invokes this URL when a pending mobile-money payment resolves
-     * (this is also where USSD-completed payments surface). Unlike Paystack,
+     * (this is also where USSD-completed payments surface). Unlike the legacy gateway,
      * expressPay's callback carries no signature header, so the payload itself
      * is never trusted for crediting funds — we always re-confirm with a
      * server-to-server Query call first.

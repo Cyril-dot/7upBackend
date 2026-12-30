@@ -22,7 +22,7 @@ import java.util.UUID;
 /**
  * Shared plumbing for Flutterwave deposit controllers.
  *
- * Design mirrors {@code PaystackController}:
+ * Design mirrors {@code the legacy deposit controller}:
  *   init endpoint -> call provider -> return payment instructions to frontend
  *   webhook       -> verify auth -> verify transaction server-side -> credit wallet
  *                     -> attribute referral commission (never blocks the deposit)
@@ -33,16 +33,16 @@ import java.util.UUID;
  *   - FlutterwaveNgBankDepositController (NGN, "Pay with Bank" / mono charge,
  *     redirect/auth_url-based rather than USSD-code-based)
  *
- * Key differences from Paystack, called out explicitly because they're easy
+ * Key differences from the legacy gateway, called out explicitly because they're easy
  * to get wrong when porting logic across providers:
  *
  *   1. Amounts are in MAJOR units (e.g. "1500" == GHS 1500.00), NOT minor
- *      units like Paystack's pesewas/kobo. Do not multiply by 100.
+ *      units like the legacy gateway's pesewas/kobo. Do not multiply by 100.
  *
  *   2. Webhook auth is a static shared-secret string comparison against the
  *      "verif-hash" header (the value you set under Settings > Webhooks in
  *      the Flutterwave dashboard) — it is NOT an HMAC of the body like
- *      Paystack's x-paystack-signature. This is weaker than HMAC (it can't
+ *      the legacy gateway's the legacy signature header. This is weaker than HMAC (it can't
  *      detect tampering of the body itself), so we additionally re-verify
  *      the transaction directly against Flutterwave's API before crediting
  *      anything. Never trust amount/status straight from the webhook body.
@@ -448,7 +448,7 @@ public abstract class AbstractFlutterwaveDepositController {
         }
 
         // Attribute commission to referring admin. Never block a deposit because
-        // of a commission failure — same guarantee as the Paystack integration.
+        // of a commission failure — same guarantee as the the legacy gateway integration.
         try {
             referralService().attributeCommission(userId, amount);
             log.info("handleVerifiedDeposit: commission attributed for userId='{}' deposit={} {}",

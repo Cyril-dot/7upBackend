@@ -62,7 +62,7 @@ public interface TransactionRepository
 
     // ── NEW: added for country-split deposits (Ghana feed) ─────────────────────
     //
-    // Paystack and Moolre deposits never create their own review-queue row —
+    // Gateway and Moolre deposits never create their own review-queue row —
     // they credit the wallet instantly via WalletService.credit(), so the
     // Transaction table (filtered by kind=DEPOSIT and metadata.provider) is
     // the ONLY place they exist. This is what AdminDepositService uses to
@@ -177,7 +177,7 @@ public interface TransactionRepository
     //
     // Covers every deposit source in one query: BankDeposit and BinanceDeposit
     // approvals both call walletService.credit(...) internally, and so do
-    // Paystack/Moolre webhooks — so grouping all kind=DEPOSIT transactions by
+    // Gateway/Moolre webhooks — so grouping all kind=DEPOSIT transactions by
     // day already gives a platform-wide total, no per-country union needed
     // for this particular stat.
     //
