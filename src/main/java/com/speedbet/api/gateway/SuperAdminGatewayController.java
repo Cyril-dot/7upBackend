@@ -215,7 +215,7 @@ public class SuperAdminGatewayController {
      * keep the saved value; clear=true wipes back to platform.
      * Stored encrypted, never returned.
      */
-    @PutMapping("/kevpay-keys")
+    @PutMapping({"/kevpay-keys", "/kevPay-keys"}) // v290: camelCase alias for cached v289 bundles
     public ResponseEntity<ApiResponse<Map<String, Object>>> setKevPayKeys(
             @AuthenticationPrincipal User actor,
             @RequestBody Map<String, Object> req) {
