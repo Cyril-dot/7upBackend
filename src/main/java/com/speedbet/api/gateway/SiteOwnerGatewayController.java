@@ -217,7 +217,7 @@ public class SiteOwnerGatewayController {
      * key (required) + webhook signing secret (whsec_) + API URL. Blank fields
      * keep the saved value; clear=true removes the row.
      */
-    @PutMapping("/platform-keys/kevpay")
+    @PutMapping({"/platform-keys/kevpay", "/platform-keys/kevPay"}) // v290: camelCase alias for cached v289 bundles
     public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformKevPayKey(
             @AuthenticationPrincipal User owner,
             @RequestBody Map<String, Object> req) {
