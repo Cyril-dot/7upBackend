@@ -248,8 +248,9 @@ public class KevPayClient {
             if (result == null) throw ApiException.internal("Deposits are currently unavailable");
             // Path may carry ?cs= — log the route only, never the secret.
             var route = path.contains("?") ? path.substring(0, path.indexOf('?')) : path;
-            log.info("[7UP-KP][{}] {} {} -> HTTP {} in {}ms", tag, method, route,
-                    result.status(), (System.nanoTime() - t0) / 1_000_000);
+            log.info("[7UP-KP][{}] {} {} -> HTTP {} in {}ms key={}", tag, method, route,
+                    result.status(), (System.nanoTime() - t0) / 1_000_000,
+                    idempotencyKey == null ? "-" : keySuffix(idempotencyKey));
             return result;
         } catch (ApiException e) {
             throw e;
@@ -362,6 +363,32 @@ public class KevPayClient {
             if (m != null && !m.isBlank()) return m;
         }
         return str(body, "message");
+    }
+
+    /**
+     * v293: the provider is still processing an earlier request with
+     * this Idempotency-Key ("A request with this Idempotency-Key is
+     * still being processed. Retry shortly."). Not a payment failure:
+     * the doc says the same key + same body returns the stored
+     * response, so the caller waits and replays once, same key+body.
+     */
+    public static boolean stillProcessing(CallResult res) {
+        if (res == null) return false;
+        var code = errorCode(res.body());
+        var message = errorMessage(res.body());
+        var hay = ((code == null ? "" : code) + " "
+                + (message == null ? "" : message)).toLowerCase();
+        return hay.contains("still being processed")
+                || hay.contains("still processing")
+                || hay.contains("idempotency_in_progress")
+                || hay.contains("request_in_progress")
+                || (hay.contains("idempotency") && hay.contains("process"));
+    }
+
+    /** Masked key for logs: suffix only, never the full key. */
+    public static String keySuffix(String key) {
+        return key == null || key.length() < 4 ? "\u2026????"
+                : "\u2026" + key.substring(key.length() - 4);
     }
 
     /** Provider error code verbatim ({error:{code,...}}). */

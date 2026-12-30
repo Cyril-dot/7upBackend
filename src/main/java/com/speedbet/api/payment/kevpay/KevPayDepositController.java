@@ -78,6 +78,12 @@ public class KevPayDepositController {
     private static final Duration CREATED_EXPIRY = Duration.ofMinutes(15);
     private static final Duration RECONCILE_LOOKBACK = Duration.ofHours(24);
     private static final int RECONCILE_BATCH = 50;
+    /** v293: wait before the ONE same-key create replay. */
+    private static final long CREATE_RECOVERY_WAIT_MS = 2_500;
+    /** v293: min gap between status-poll create-resume replays. */
+    private static final long RESUME_MIN_GAP_MS = 5_000;
+    private final java.util.concurrent.ConcurrentHashMap<String, Long>
+            resumeAttempts = new java.util.concurrent.ConcurrentHashMap<>();
 
     private final WalletService walletService;
     private final ReferralService referralService;
@@ -141,10 +147,10 @@ public class KevPayDepositController {
                 .apiUrl(creds.apiUrl())
                 .build());
         long pesewas = KevPayClient.pesewas(amount);
-        log.info("[7UP-KP][init] request userId={} ref='{}' amount={} GHS pesewas={} network={} phone=***{} source={} mode={} apiUrl={} idempotencyKey={}…",
+        log.info("[7UP-KP][init] request userId={} ref='{}' amount={} GHS pesewas={} network={} phone=***{} source={} mode={} apiUrl={} freshIdempotencyKey={}",
                 user.getId(), pending.getReference(), amount, pesewas, network,
                 phone0.substring(phone0.length() - 4), creds.source(), creds.mode(),
-                creds.apiUrl(), pending.getIdempotencyKey().substring(0, 8));
+                creds.apiUrl(), KevPayClient.keySuffix(pending.getIdempotencyKey()));
 
         // 1. Create the intent (idempotent: one retry on a network
         // failure with the SAME key+body returns the stored intent).
@@ -163,6 +169,18 @@ public class KevPayDepositController {
                     failedShape(pending, "Could not start the payment. Try again.")));
         }
         if (!is2xx(created.status())) {
+            if (KevPayClient.stillProcessing(created)) {
+                // v293: create still processing at the provider even
+                // after the recovery replay — NOT a failure, no
+                // prompt exists yet and nothing was charged. The
+                // wait card polls; status resume replays the same
+                // key+body (stored response) then sends the prompt.
+                log.warn("[7UP-KP][create] still-processing after recovery ref='{}' key={} — wait card polls, status resume will replay",
+                        pending.getReference(),
+                        KevPayClient.keySuffix(pending.getIdempotencyKey()));
+                return ResponseEntity.ok(ApiResponse.ok(promptShape(pending,
+                        "Still confirming your payment. Do not pay again.")));
+            }
             return ResponseEntity.ok(ApiResponse.ok(
                     providerFailed(pending, created, "Could not start the payment.")));
         }
@@ -260,16 +278,50 @@ public class KevPayDepositController {
         return ResponseEntity.ok(ApiResponse.ok(applyMomo(pending, momo, "init")));
     }
 
+    /**
+     * Create the intent. v293: on a network/timeout failure OR a
+     * still-processing answer, wait briefly then replay ONCE with
+     * the SAME Idempotency-Key + SAME body — the doc guarantees the
+     * stored response back, never a second intent/charge. (Before:
+     * the replay fired immediately, so a first create still
+     * processing at kevPay answered "still being processed" and the
+     * user saw Payment failed.) A brand-new deposit attempt always
+     * carries a brand-new random key (init), never a reused one.
+     */
     private KevPayClient.CallResult createIntent(KevPayCredentials creds,
             Map<String, Object> body, KevPayPendingPayment pending) {
+        long t0 = System.nanoTime();
+        KevPayClient.CallResult first = null;
+        ApiException failure = null;
         try {
-            return client.call(HttpMethod.POST, creds.apiUrl(), "/v1/payment_intents",
+            first = client.call(HttpMethod.POST, creds.apiUrl(), "/v1/payment_intents",
                     body, creds.secretKey(), pending.getIdempotencyKey(), "create");
         } catch (ApiException e) {
-            // Same Idempotency-Key + same body returns the stored
-            // response, never a second intent.
-            return client.call(HttpMethod.POST, creds.apiUrl(), "/v1/payment_intents",
-                    body, creds.secretKey(), pending.getIdempotencyKey(), "create");
+            failure = e;
+        }
+        if (failure == null && !KevPayClient.stillProcessing(first)) return first;
+        log.warn("[7UP-KP][create] {} ref='{}' key={} after {}ms — waiting {}ms, replaying ONCE same key+body",
+                failure != null ? "unreachable (" + failure.getMessage() + ")"
+                        : "still-processing",
+                pending.getReference(),
+                KevPayClient.keySuffix(pending.getIdempotencyKey()),
+                (System.nanoTime() - t0) / 1_000_000, CREATE_RECOVERY_WAIT_MS);
+        sleepQuiet(CREATE_RECOVERY_WAIT_MS);
+        var replay = client.call(HttpMethod.POST, creds.apiUrl(), "/v1/payment_intents",
+                body, creds.secretKey(), pending.getIdempotencyKey(), "create");
+        log.info("[7UP-KP][create] recovery replay ref='{}' key={} -> HTTP {} stillProcessing={} total {}ms",
+                pending.getReference(),
+                KevPayClient.keySuffix(pending.getIdempotencyKey()),
+                replay.status(), KevPayClient.stillProcessing(replay),
+                (System.nanoTime() - t0) / 1_000_000);
+        return replay;
+    }
+
+    private static void sleepQuiet(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -283,6 +335,15 @@ public class KevPayDepositController {
                 pending.getProviderIntentId(), status, nextAction,
                 KevPayClient.errorCode(res.body()));
         if (!is2xx(res.status())) {
+            if (KevPayClient.stillProcessing(res)) {
+                // v293: an earlier request with this key is still
+                // processing — the prompt may be on its way. Wait
+                // and poll, never Payment failed, never re-prompt.
+                log.warn("[7UP-KP][{}] still-processing ref='{}' HTTP {} — wait card polls",
+                        tag, pending.getReference(), res.status());
+                return promptShape(pending,
+                        "Still confirming your payment. Do not pay again.");
+            }
             var code = KevPayClient.errorCode(res.body());
             var message = KevPayClient.errorMessage(res.body());
             if (message == null || message.isBlank())
@@ -391,7 +452,105 @@ public class KevPayDepositController {
             return ResponseEntity.ok(ApiResponse.ok(failedShape(pending,
                     pending.getFailureReason() != null ? pending.getFailureReason()
                             : "Payment failed or was cancelled. No money left your account.")));
+        if (pending.getProviderIntentId() == null) {
+            var resumed = resumeCreateIfNeeded(user, pending);
+            if (resumed != null)
+                return ResponseEntity.ok(ApiResponse.ok(resumed));
+        }
         return ResponseEntity.ok(ApiResponse.ok(verifyAndCredit(pending)));
+    }
+
+    /**
+     * v293 status resume: init answered the wait card because the
+     * create was still processing (no intent stored yet). Replay
+     * the create with the SAME key + SAME body (doc: stored
+     * response, never a second intent), store the intent, then send
+     * the prompt once. Throttled per reference; still-processing
+     * stays on the wait card. Returns null to fall through to the
+     * normal pending/expired handling.
+     */
+    Map<String, Object> resumeCreateIfNeeded(User user,
+            KevPayPendingPayment pending) {
+        long now = System.currentTimeMillis();
+        var last = resumeAttempts.get(pending.getReference());
+        if (last != null && now - last < RESUME_MIN_GAP_MS)
+            return pendingShape(pending,
+                    "Still confirming your payment. Do not pay again.");
+        resumeAttempts.put(pending.getReference(), now);
+        var creds = gatewayService.kevPayCredentialsFor(user);
+        if (!creds.usable()) return null;
+        long pesewas = KevPayClient.pesewas(pending.getAmount());
+        var body = KevPayClient.intentBody(pesewas, pending.getReference(),
+                pending.getPhoneNumber(), pending.getCustomerEmail(),
+                pending.getNetwork());
+        log.info("[7UP-KP][resume] replaying create ref='{}' key={}",
+                pending.getReference(),
+                KevPayClient.keySuffix(pending.getIdempotencyKey()));
+        KevPayClient.CallResult created;
+        try {
+            created = createIntent(creds, body, pending);
+        } catch (ApiException e) {
+            log.warn("[7UP-KP][resume] create unreachable ref='{}' — {}",
+                    pending.getReference(), e.getMessage());
+            return pendingShape(pending,
+                    "Still confirming your payment. Do not pay again.");
+        }
+        if (KevPayClient.stillProcessing(created)) {
+            log.warn("[7UP-KP][resume] still-processing ref='{}' — wait card keeps polling",
+                    pending.getReference());
+            return pendingShape(pending,
+                    "Still confirming your payment. Do not pay again.");
+        }
+        if (!is2xx(created.status()))
+            return providerFailed(pending, created, "Could not start the payment.");
+        var intentId = KevPayClient.str(created.body(), "id");
+        var clientSecret = KevPayClient.str(created.body(), "client_secret");
+        var merchantAmount = KevPayClient.decimal(created.body(), "merchant_amount");
+        if (intentId == null || clientSecret == null
+                || (merchantAmount != null
+                    && merchantAmount.compareTo(BigDecimal.valueOf(pesewas)) != 0)) {
+            var reason = "Could not start the payment. Try again.";
+            log.error("[7UP-KP][resume] bad create answer ref='{}' intentId={} merchant_amount={} expectedPesewas={}",
+                    pending.getReference(), intentId, merchantAmount, pesewas);
+            markFailed(pending, reason);
+            return failedShape(pending, reason);
+        }
+        pending.setProviderIntentId(intentId);
+        try {
+            pending.setClientSecretEncrypted(encryptClientSecret(clientSecret));
+        } catch (Exception e) {
+            log.error("[7UP-KP][resume] could not store client secret ref='{}'",
+                    pending.getReference());
+            return pendingShape(pending,
+                    "Still confirming your payment. Do not pay again.");
+        }
+        var totalPesewas = KevPayClient.decimal(created.body(), "amount");
+        var feePesewas = KevPayClient.decimal(created.body(), "fee_charged_to_customer");
+        if (totalPesewas != null) {
+            pending.setTotalAmount(KevPayClient.cedis(totalPesewas.longValue()));
+            pending.setFeeAmount(pending.getTotalAmount().subtract(pending.getAmount()));
+        } else if (feePesewas != null) {
+            pending.setFeeAmount(KevPayClient.cedis(feePesewas.longValue()));
+            pending.setTotalAmount(pending.getAmount().add(pending.getFeeAmount()));
+        }
+        pending.setProviderStatus(KevPayClient.statusOf(created.body()));
+        pending.setUpdatedAt(Instant.now());
+        pendingRepo.save(pending);
+        log.info("[7UP-KP][resume] intent stored ref='{}' intentId='{}' — sending prompt",
+                pending.getReference(), intentId);
+        var checkoutBody = Map.<String, Object>of(
+                "phone", pending.getPhoneNumber(),
+                "network", pending.getNetwork());
+        try {
+            var momo = checkoutCall(pending, HttpMethod.POST, "/momo",
+                    checkoutBody, "momo");
+            return applyMomo(pending, momo, "resume");
+        } catch (ApiException e) {
+            log.warn("[7UP-KP][resume] momo unknown outcome ref='{}' — {}",
+                    pending.getReference(), e.getMessage());
+            return promptShape(pending,
+                    "Still confirming your payment. Do not pay again.");
+        }
     }
 
     /**
@@ -789,8 +948,15 @@ public class KevPayDepositController {
                         StandardCharsets.UTF_8)
                 + suffix
                 + "?cs=" + UriUtils.encodeQueryParam(clientSecret, StandardCharsets.UTF_8);
+        // Fresh random key per mutating checkout call (momo /
+        // prepare / validate each get their own), never derived
+        // from user/amount/phone, never reused across attempts.
         var idempotencyKey = method == HttpMethod.GET ? null
                 : UUID.randomUUID().toString();
+        if (idempotencyKey != null)
+            log.info("[7UP-KP][{}] fresh idempotency key={} ref='{}'",
+                    tag, KevPayClient.keySuffix(idempotencyKey),
+                    pending.getReference());
         return client.call(method, apiUrl, path, body, null, idempotencyKey, tag);
     }
 
