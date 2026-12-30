@@ -97,6 +97,7 @@ public class KevPayDepositController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> init(
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
+        long initT0 = System.nanoTime();
         gatewayService.requireDepositsEnabled(user);
         // Selected = active: kevPay only starts a deposit when it is
         // the branch's selected Ghana gateway — never substituted.
@@ -207,41 +208,14 @@ public class KevPayDepositController {
         pending.setUpdatedAt(Instant.now());
         pendingRepo.save(pending);
 
-        // 2. Prepare — account-name lookup; never refuses on a miss
-        // (201 account_name null), prompt is the final check.
+        // 2. Momo — send the prompt DIRECTLY (v292 speed). The
+        // intent already carries phone+network and the momo body
+        // carries both, so the prepare account-name lookup round
+        // trip is skipped (doc: both POSTs fall back to the intent
+        // number; prepare never refuses and the prompt is the final
+        // check). Network failure = unknown: the prompt may be out;
+        // stay pending, poll settles, never resend.
         var checkoutBody = Map.<String, Object>of("phone", phone0, "network", network);
-        KevPayClient.CallResult prepared;
-        try {
-            prepared = checkoutCall(pending, HttpMethod.POST, "/prepare",
-                    checkoutBody, "prepare");
-        } catch (ApiException e) {
-            // Still no prompt; a repeat prepare returns the stored
-            // binding, so one retry is safe.
-            try {
-                prepared = checkoutCall(pending, HttpMethod.POST, "/prepare",
-                        checkoutBody, "prepare");
-            } catch (ApiException e2) {
-                log.warn("[7UP-KP][prepare] unreachable ref='{}' — {}",
-                        pending.getReference(), e2.getMessage());
-                markFailed(pending, "Could not start the payment. Try again.");
-                return ResponseEntity.ok(ApiResponse.ok(
-                        failedShape(pending, "Could not start the payment. Try again.")));
-            }
-        }
-        if (!is2xx(prepared.status())) {
-            return ResponseEntity.ok(ApiResponse.ok(
-                    providerFailed(pending, prepared, "Could not start the payment.")));
-        }
-        var accountName = KevPayClient.str(prepared.body(), "account_name");
-        if (accountName != null) pending.setAccountName(accountName);
-        pending.setUpdatedAt(Instant.now());
-        pendingRepo.save(pending);
-        log.info("[7UP-KP][prepare] ref='{}' intentId='{}' accountName={}",
-                pending.getReference(), intentId,
-                accountName != null ? "present" : "null");
-
-        // 3. Momo — send the prompt. Network failure = unknown: the
-        // prompt may be out; stay pending, poll settles, never resend.
         KevPayClient.CallResult momo;
         try {
             momo = checkoutCall(pending, HttpMethod.POST, "/momo",
@@ -252,6 +226,37 @@ public class KevPayDepositController {
             return ResponseEntity.ok(ApiResponse.ok(promptShape(pending,
                     "Still confirming your payment. Do not pay again.")));
         }
+        // Definitive rejection that names the missing account check
+        // (no prompt was sent): run prepare once, then momo once.
+        // Any other rejection stays verbatim in applyMomo.
+        if (!is2xx(momo.status()) && momo.status() != 409 && momo.status() != 410) {
+            var code = KevPayClient.errorCode(momo.body());
+            var msg = KevPayClient.errorMessage(momo.body());
+            var hint = ((code == null ? "" : code) + " "
+                    + (msg == null ? "" : msg)).toLowerCase();
+            if (hint.contains("prepare") || hint.contains("phone_required")
+                    || hint.contains("consent") || hint.contains("account check")) {
+                log.warn("[7UP-KP][momo] rejected ref='{}' HTTP {} code={} — prepare fallback once",
+                        pending.getReference(), momo.status(), code);
+                try {
+                    var prepared = checkoutCall(pending, HttpMethod.POST,
+                            "/prepare", checkoutBody, "prepare");
+                    var accountName = KevPayClient.str(prepared.body(), "account_name");
+                    if (accountName != null) pending.setAccountName(accountName);
+                    if (is2xx(prepared.status())) {
+                        momo = checkoutCall(pending, HttpMethod.POST, "/momo",
+                                checkoutBody, "momo");
+                    }
+                } catch (ApiException e) {
+                    log.warn("[7UP-KP][prepare-fallback] unknown outcome ref='{}' — {}",
+                            pending.getReference(), e.getMessage());
+                    return ResponseEntity.ok(ApiResponse.ok(promptShape(pending,
+                            "Still confirming your payment. Do not pay again.")));
+                }
+            }
+        }
+        log.info("[7UP-KP][init] click->prompt answer ref='{}' in {}ms (create+momo, prepare skipped)",
+                pending.getReference(), (System.nanoTime() - initT0) / 1_000_000);
         return ResponseEntity.ok(ApiResponse.ok(applyMomo(pending, momo, "init")));
     }
 
@@ -430,14 +435,21 @@ public class KevPayDepositController {
     Map<String, Object> applyCheckoutStatus(KevPayPendingPayment pending,
             Map<String, Object> body) {
         var status = KevPayClient.statusOf(body);
+        boolean dirty = status != null
+                && !status.equals(pending.getProviderStatus());
         if (status != null) pending.setProviderStatus(status);
         var amountMinor = KevPayClient.decimal(body, "amount_minor");
         if (amountMinor != null && pending.getTotalAmount() == null) {
             pending.setTotalAmount(KevPayClient.cedis(amountMinor.longValue()));
             pending.setFeeAmount(pending.getTotalAmount().subtract(pending.getAmount()));
+            dirty = true;
         }
-        pending.setUpdatedAt(Instant.now());
-        pendingRepo.save(pending);
+        // v292: fast polls must not write the DB when nothing
+        // changed (terminal paths save in creditOnce/markFailed).
+        if (dirty) {
+            pending.setUpdatedAt(Instant.now());
+            pendingRepo.save(pending);
+        }
         log.info("[7UP-KP][status] ref='{}' intentId='{}' status={} next_action={} amount_minor={} merchant_amount={} fee_charged_to_customer={}",
                 pending.getReference(), pending.getProviderIntentId(), status,
                 KevPayClient.nextActionType(body), amountMinor,
@@ -657,7 +669,7 @@ public class KevPayDepositController {
     }
 
     /** Background reconciliation for pending prompts (unknown waits). */
-    @Scheduled(fixedDelay = 10_000, initialDelay = 25_000)
+    @Scheduled(fixedDelay = 2_000, initialDelay = 15_000)
     public void reconcilePending() {
         var cutoff = Instant.now().minus(RECONCILE_LOOKBACK);
         var rows = pendingRepo.findByStatusAndCreatedAtAfterOrderByCreatedAtAsc("PENDING", cutoff);
@@ -668,7 +680,7 @@ public class KevPayDepositController {
             if (checked >= RECONCILE_BATCH) break;
             long ageSeconds = Math.max(0,
                     Duration.between(pending.getCreatedAt(), now).getSeconds());
-            long minGapSeconds = ageSeconds < 120 ? 9 : (ageSeconds < 1200 ? 29 : 299);
+            long minGapSeconds = ageSeconds < 120 ? 3 : (ageSeconds < 1200 ? 14 : 119);
             if (pending.getUpdatedAt() != null
                     && pending.getUpdatedAt().isAfter(now.minusSeconds(minGapSeconds))) continue;
             checked++;
