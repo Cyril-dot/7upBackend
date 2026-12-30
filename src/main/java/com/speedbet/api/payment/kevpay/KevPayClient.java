@@ -13,6 +13,7 @@ import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.netty.http.client.HttpClient;
+import reactor.netty.resources.ConnectionProvider;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -58,8 +59,25 @@ public class KevPayClient {
 
     public static final String RETURN_URL = "https://7up-six.vercel.app/#/wallet";
 
-    private static final Duration TIMEOUT = Duration.ofSeconds(30);
-    private static final int CONNECT_TIMEOUT_MS = 10_000;
+    // v292 speed: tight per-call timeouts (was flat 30s) and a
+    // shared keep-alive connection pool (was a fresh HttpClient per
+    // call = new TCP+TLS handshake on every create/momo/status).
+    private static final Duration TIMEOUT = Duration.ofSeconds(20);
+    private static final Duration STATUS_TIMEOUT = Duration.ofSeconds(10);
+    private static final int CONNECT_TIMEOUT_MS = 5_000;
+    private static final ConnectionProvider POOL = ConnectionProvider.builder("kevpay")
+            .maxConnections(20)
+            .maxIdleTime(Duration.ofSeconds(60))
+            .maxLifeTime(Duration.ofMinutes(5))
+            .pendingAcquireTimeout(Duration.ofSeconds(5))
+            .build();
+    private static final WebClient SHARED = WebClient.builder()
+            .clientConnector(new ReactorClientHttpConnector(
+                    HttpClient.create(POOL)
+                            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS,
+                                    CONNECT_TIMEOUT_MS)
+                            .keepAlive(true)))
+            .build();
     private static final Pattern EMAIL_PATTERN =
             Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
 
@@ -68,11 +86,7 @@ public class KevPayClient {
     public record CallResult(int status, Map<String, Object> body, String rawBody) {}
 
     private WebClient client() {
-        var http = HttpClient.create()
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, CONNECT_TIMEOUT_MS);
-        return WebClient.builder()
-                .clientConnector(new ReactorClientHttpConnector(http))
-                .build();
+        return SHARED;
     }
 
     /** MTN|TELECEL|AIRTELTIGO as documented, else null. */
@@ -212,6 +226,7 @@ public class KevPayClient {
     public CallResult call(HttpMethod method, String apiUrl, String path,
             Map<String, Object> body, String secretKey, String idempotencyKey,
             String tag) {
+        long t0 = System.nanoTime();
         try {
             var spec = client().method(method)
                     .uri(apiUrl + path)
@@ -228,18 +243,20 @@ public class KevPayClient {
                     response.bodyToMono(String.class).defaultIfEmpty("")
                             .map(raw -> new CallResult(response.statusCode().value(),
                                     parseQuiet(raw), raw)))
-                    .timeout(TIMEOUT)
+                    .timeout("status".equals(tag) ? STATUS_TIMEOUT : TIMEOUT)
                     .block();
             if (result == null) throw ApiException.internal("Deposits are currently unavailable");
             // Path may carry ?cs= — log the route only, never the secret.
             var route = path.contains("?") ? path.substring(0, path.indexOf('?')) : path;
-            log.info("[7UP-KP][{}] {} {} -> HTTP {}", tag, method, route, result.status());
+            log.info("[7UP-KP][{}] {} {} -> HTTP {} in {}ms", tag, method, route,
+                    result.status(), (System.nanoTime() - t0) / 1_000_000);
             return result;
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
             var reason = upstreamReason(e);
-            log.error("[7UP-KP][{}] call failed: {}", tag, reason);
+            log.error("[7UP-KP][{}] call failed after {}ms: {}", tag,
+                    (System.nanoTime() - t0) / 1_000_000, reason);
             throw new ApiException(reason, HttpStatus.BAD_GATEWAY);
         }
     }
