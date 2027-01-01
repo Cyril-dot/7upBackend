@@ -34,7 +34,7 @@ public class BranchGatewaySetting {
     @Column(name = "super_admin_id", nullable = false, unique = true)
     private UUID superAdminId;
 
-    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, KEVPAY, ONEWALLET, ZENTPAY. */
+    /** Ghana deposit gateway. Allowed: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, KEVPAY, ONEWALLET, ZENTPAY, INSTANTPAY. */
     @Column(name = "gh_gateway", nullable = false, length = 30)
     @Builder.Default
     private String ghGateway = "AKWAPAY";
@@ -258,6 +258,24 @@ public class BranchGatewaySetting {
 
     @Column(name = "gh_zentpay_webhook_secret_last4", length = 10)
     private String ghZentpayWebhookSecretLast4;
+
+    // ── Ghana: this branch's OWN InstantPay credentials (v295) ────────
+    // Encrypted with GatewaySecretCrypto (server env GATEWAY_KEY_SECRET).
+    // ip_live_.../ip_test_... key is required for the MoMo direct
+    // push; the webhook signing secret verifies x-signature
+    // (HMAC-SHA256 hex). Blank = fall back to the platform bundle.
+    // Nullable columns only, ddl-auto=update adds them safely; no SQL.
+    @Column(name = "gh_instantpay_secret_key", length = 500)
+    private String ghInstantpaySecretKey;
+
+    @Column(name = "gh_instantpay_secret_key_last4", length = 10)
+    private String ghInstantpaySecretKeyLast4;
+
+    @Column(name = "gh_instantpay_webhook_secret", length = 500)
+    private String ghInstantpayWebhookSecret;
+
+    @Column(name = "gh_instantpay_webhook_secret_last4", length = 10)
+    private String ghInstantpayWebhookSecretLast4;
 
     // ── This branch's OWN One Wallet secret (v279) ───────────────────
     // One key (ok_test_.../ok_live_...) serves Ghana MoMo, Nigeria

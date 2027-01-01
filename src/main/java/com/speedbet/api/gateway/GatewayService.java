@@ -69,7 +69,7 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "KEVPAY", "ONEWALLET", "ZENTPAY");
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "KEVPAY", "ONEWALLET", "ZENTPAY", "INSTANTPAY");
     public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
@@ -145,7 +145,7 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, KEVPAY, ONEWALLET, ZENTPAY.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, KEVPAY, ONEWALLET, ZENTPAY, INSTANTPAY.");
         return v;
     }
 
@@ -419,6 +419,8 @@ public class GatewayService {
                     return oneWalletCredentialsFor(user).usable();
                 case "ZENTPAY":
                     return zentPayCredentialsFor(user).usable();
+                case "INSTANTPAY":
+                    return instantPayCredentialsFor(user).usable();
                 case "MEGAPAY":
                     return (saId.isPresent()
                                 && branchMegaPaySecretKey(saId.get())
@@ -453,6 +455,11 @@ public class GatewayService {
             }
             if ("ZENTPAY".equals(gh)) {
                 if (!zentPayCredentialsFor(user).usable())
+                    return "Deposits are not live yet.";
+                return null;
+            }
+            if ("INSTANTPAY".equals(gh)) {
+                if (!instantPayCredentialsFor(user).usable())
                     return "Deposits are not live yet.";
                 return null;
             }
@@ -2313,6 +2320,212 @@ public class GatewayService {
     /** Platform-only bundle (owner Test connection). */
     public ZentPayCredentials platformZentPayCredentials() {
         return zentPayCredentialsForBranch(null);
+    }
+
+    // ─── InstantPay credentials (v295) ────────────────────────────────────
+    // Ghana MoMo direct push. One secret key (ip_test_.../ip_live_...)
+    // is required; the webhook signing secret verifies
+    // x-signature (HMAC-SHA256) and should be saved for
+    // webhook settlement (poll/reconcile settle without it). Branch
+    // bundle (SA-set) else platform bundle (owner-set) — the bundle
+    // stays coherent: a branch secret never mixes with the platform
+    // webhook secret. No env fallback: keys are panel-set. Encrypted
+    // at rest; status masked only, never rendered back.
+
+    public static final String INSTANTPAY_WEBHOOK_URL =
+            "https://sevenupbackend-v59c.onrender.com/api/webhooks/instantpay";
+
+    public record InstantPayCredentials(String secretKey, String webhookSecret,
+            String source) {
+        public boolean usable() {
+            return secretKey != null && !secretKey.isBlank();
+        }
+        public String mode() {
+            return instantPayMode(secretKey);
+        }
+    }
+
+    /** test | live from the ip_test_ / ip_live_ prefix, else null. */
+    public static String instantPayMode(String secretKey) {
+        if (secretKey == null) return null;
+        var v = secretKey.trim();
+        if (v.startsWith("ip_test_") && v.length() > 8) return "test";
+        if (v.startsWith("ip_live_") && v.length() > 8) return "live";
+        return null;
+    }
+
+    private static String requireInstantPaySecret(String raw) {
+        var v = raw == null ? "" : raw.trim();
+        if (instantPayMode(v) == null) {
+            throw ApiException.badRequest(
+                    "InstantPay key must start with ip_test_ or ip_live_ — paste the ip_ key from InstantPay.");
+        }
+        return v;
+    }
+
+    /** Optional webhook signing secret; blank = leave as-is. The
+     *  docs give no prefix for it, so any saved value is accepted. */
+    private static String optInstantPayWebhookSecret(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        var v = raw.trim();
+        if (v.length() < 8) {
+            throw ApiException.badRequest(
+                    "InstantPay webhook secret looks too short — paste the signing secret from InstantPay, or leave it blank.");
+        }
+        return v;
+    }
+
+    /** Masked branch InstantPay status — set/unset + last4 + source only. */
+    public Map<String, Object> instantPayKeyStatus(UUID saId) {
+        var s = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
+        boolean sec = s != null && present(s.getGhInstantpaySecretKey());
+        boolean wh = s != null && present(s.getGhInstantpayWebhookSecret());
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", sec);
+        out.put("secretKeyLast4", sec ? s.getGhInstantpaySecretKeyLast4() : null);
+        out.put("webhookSecretSet", wh);
+        out.put("webhookSecretLast4", wh ? s.getGhInstantpayWebhookSecretLast4() : null);
+        out.put("source", sec ? "branch"
+                : (platformInstantPayCredentials().usable() ? "platform" : "none"));
+        out.put("usable", sec);
+        out.put("mode", instantPayCredentialsForBranch(saId).mode());
+        out.put("webhookUrl", INSTANTPAY_WEBHOOK_URL);
+        return out;
+    }
+
+    /** Masked platform InstantPay status — set/unset + last4 + source only. */
+    public Map<String, Object> platformInstantPayKeyStatus() {
+        var row = platformKeyRepo.findById("INSTANTPAY").orElse(null);
+        boolean sec = row != null && present(row.getEncryptedSecretKey());
+        boolean wh = row != null && present(row.getEncryptedWebhookSecret());
+        var out = new LinkedHashMap<String, Object>();
+        out.put("secretKeySet", sec);
+        out.put("secretKeyLast4", sec ? row.getSecretKeyLast4() : null);
+        out.put("webhookSecretSet", wh);
+        out.put("webhookSecretLast4", wh ? row.getWebhookSecretLast4() : null);
+        out.put("source", sec ? "platform" : "none");
+        out.put("usable", sec);
+        out.put("mode", platformInstantPayCredentials().mode());
+        out.put("webhookUrl", INSTANTPAY_WEBHOOK_URL);
+        return out;
+    }
+
+    /**
+     * SA write of their branch InstantPay bundle. Blank fields keep the
+     * saved value (so the webhook secret can be added on its own);
+     * clear=true wipes the whole branch bundle back to platform.
+     */
+    @Transactional
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
+    public Map<String, Object> setInstantPayKeys(User sa, String secretKey,
+            String webhookSecret, boolean clear) {
+        if (sa == null || sa.getRole() != UserRole.SUPER_ADMIN) {
+            throw ApiException.forbidden("Only a super admin can set InstantPay credentials for their branch.");
+        }
+        var setting = settingRepo.findBySuperAdminId(sa.getId())
+                .orElseGet(() -> BranchGatewaySetting.builder()
+                        .superAdminId(sa.getId()).ghGateway(DEFAULT_GH).ngGateway(DEFAULT_NG).build());
+        var before = instantPayKeyStatus(sa.getId());
+        if (clear) {
+            setting.setGhInstantpaySecretKey(null); setting.setGhInstantpaySecretKeyLast4(null);
+            setting.setGhInstantpayWebhookSecret(null); setting.setGhInstantpayWebhookSecretLast4(null);
+        } else {
+            if (present(secretKey)) {
+                var v = requireInstantPaySecret(secretKey);
+                setting.setGhInstantpaySecretKey(encryptOrThrow(v));
+                setting.setGhInstantpaySecretKeyLast4(last4(v));
+            }
+            var wh = optInstantPayWebhookSecret(webhookSecret);
+            if (wh != null) {
+                setting.setGhInstantpayWebhookSecret(encryptOrThrow(wh));
+                setting.setGhInstantpayWebhookSecretLast4(last4(wh));
+            }
+            if (!present(setting.getGhInstantpaySecretKey())) {
+                throw ApiException.badRequest(
+                        "Paste the InstantPay ip_ key, or use Use platform.");
+            }
+        }
+        setting.setUpdatedBy(sa.getId());
+        setting.setUpdatedAt(Instant.now());
+        var saved = settingRepo.save(setting);
+        var after = instantPayKeyStatus(sa.getId());
+        auditService.log(sa.getId(), "SET_INSTANTPAY_KEYS", "branch_gateway_settings", saved.getId(),
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "webhookSecretSet", before.get("webhookSecretSet")),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "webhookSecretSet", after.get("webhookSecretSet")), null);
+        return after;
+    }
+
+    /** Owner write of the platform InstantPay bundle. Same blank/clear rules. */
+    @Transactional
+    @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
+    public Map<String, Object> setPlatformInstantPayKey(User owner, String secretKey,
+            String webhookSecret, boolean clear) {
+        if (owner == null || owner.getRole() != UserRole.SITE_OWNER) {
+            throw ApiException.forbidden("Only the site owner can set the platform InstantPay credentials.");
+        }
+        var before = platformInstantPayKeyStatus();
+        if (clear) {
+            platformKeyRepo.deleteById("INSTANTPAY");
+        } else {
+            var row = platformKeyRepo.findById("INSTANTPAY")
+                    .orElseGet(() -> PlatformGatewayKey.builder().gateway("INSTANTPAY").build());
+            if (present(secretKey)) {
+                var v = requireInstantPaySecret(secretKey);
+                row.setEncryptedSecretKey(encryptOrThrow(v));
+                row.setSecretKeyLast4(last4(v));
+            }
+            var wh = optInstantPayWebhookSecret(webhookSecret);
+            if (wh != null) {
+                row.setEncryptedWebhookSecret(encryptOrThrow(wh));
+                row.setWebhookSecretLast4(last4(wh));
+            }
+            if (!present(row.getEncryptedSecretKey())) {
+                throw ApiException.badRequest("Paste the InstantPay ip_ key, or use Remove.");
+            }
+            row.setUpdatedAt(Instant.now());
+            platformKeyRepo.save(row);
+        }
+        var after = platformInstantPayKeyStatus();
+        auditService.log(owner.getId(), "SET_PLATFORM_INSTANTPAY_KEYS", "platform_gateway_keys", null,
+                Map.of("secretKeySet", before.get("secretKeySet"),
+                        "webhookSecretSet", before.get("webhookSecretSet")),
+                Map.of("secretKeySet", after.get("secretKeySet"),
+                        "webhookSecretSet", after.get("webhookSecretSet")), null);
+        return after;
+    }
+
+    /** Resolved InstantPay bundle for a branch (branch wins, else platform). */
+    public InstantPayCredentials instantPayCredentialsForBranch(UUID saId) {
+        var s = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
+        String branchSecret = s == null ? null : decryptOrNull(s.getGhInstantpaySecretKey());
+        if (present(branchSecret) && instantPayMode(branchSecret) != null) {
+            return new InstantPayCredentials(branchSecret,
+                    decryptOrNull(s.getGhInstantpayWebhookSecret()), "branch");
+        }
+        var row = platformKeyRepo.findById("INSTANTPAY").orElse(null);
+        String platformSecret = row == null ? null : decryptOrNull(row.getEncryptedSecretKey());
+        if (present(platformSecret) && instantPayMode(platformSecret) != null) {
+            return new InstantPayCredentials(platformSecret,
+                    decryptOrNull(row.getEncryptedWebhookSecret()), "platform");
+        }
+        return new InstantPayCredentials(null, null, "none");
+    }
+
+    public InstantPayCredentials instantPayCredentialsFor(User user) {
+        var saId = user == null ? Optional.<UUID>empty() : resolveBranchSuperAdmin(user);
+        return instantPayCredentialsForBranch(saId.orElse(null));
+    }
+
+    public InstantPayCredentials instantPayCredentialsForUserId(UUID userId) {
+        var saId = resolveBranchSuperAdminId(userId);
+        return instantPayCredentialsForBranch(saId.orElse(null));
+    }
+
+    /** Platform-only bundle (owner Test connection). */
+    public InstantPayCredentials platformInstantPayCredentials() {
+        return instantPayCredentialsForBranch(null);
     }
 
     // ─── One Wallet credentials (v279) ─────────────────────────────────

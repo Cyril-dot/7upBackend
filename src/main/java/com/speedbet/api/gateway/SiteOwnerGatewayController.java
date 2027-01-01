@@ -117,6 +117,7 @@ public class SiteOwnerGatewayController {
         out.put("megaPayKeys", gatewayService.platformMegaPayKeyStatus());
         out.put("kevPayKeys", gatewayService.platformKevPayKeyStatus());
         out.put("zentPayKeys", gatewayService.platformZentPayKeyStatus());
+        out.put("instantPayKeys", gatewayService.platformInstantPayKeyStatus());
         out.put("oneWalletKeys", gatewayService.platformOneWalletKeyStatus());
         return ResponseEntity.ok(ApiResponse.ok(out));
     }
@@ -248,6 +249,25 @@ public class SiteOwnerGatewayController {
                         str.apply("webhookSecret"), clear),
                 clear ? "Platform ZentPay credentials removed."
                         : "Platform ZentPay credentials saved."));
+    }
+
+    /**
+     * Site-owner write of the PLATFORM InstantPay bundle (v295): ip_
+     * key (required) + webhook signing secret. Blank fields keep
+     * the saved value; clear=true removes the row.
+     */
+    @PutMapping("/platform-keys/instantpay")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> setPlatformInstantPayKey(
+            @AuthenticationPrincipal User owner,
+            @RequestBody Map<String, Object> req) {
+        boolean clear = Boolean.TRUE.equals(req.get("clear"));
+        java.util.function.Function<String, String> str = k ->
+                req.get(k) == null ? null : req.get(k).toString();
+        return ResponseEntity.ok(ApiResponse.ok(
+                gatewayService.setPlatformInstantPayKey(owner, str.apply("secretKey"),
+                        str.apply("webhookSecret"), clear),
+                clear ? "Platform InstantPay credentials removed."
+                        : "Platform InstantPay credentials saved."));
     }
 
     /**
