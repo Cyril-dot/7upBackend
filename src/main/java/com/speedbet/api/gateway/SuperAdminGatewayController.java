@@ -254,7 +254,7 @@ public class SuperAdminGatewayController {
     }
 
     /**
-     * Direct set of the branch's OWN InstantPay bundle (v295): ip_
+     * Direct set of the branch's OWN InstantPay key (v296, no webhook secret): ip_
      * key (required) + webhook signing secret. Blank fields keep
      * the saved value; clear=true wipes back to platform. Stored
      * encrypted, never returned.
