@@ -474,16 +474,18 @@ public class InstantPayDepositController {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // Webhook — POST /api/webhooks/instantpay (raw body)
-    // x-signature = hex HMAC-SHA256 of the raw body with the
-    // signing secret, verified BEFORE processing (branch/platform
-    // bundle resolved from the pending reference).
-    // payment_intent.succeeded data{intent_id, reference,
-    // merchant_amount (pesewas), amount (pesewas)}: exact
-    // reference + merchant_amount checked, duplicates deduped by
-    // the SUCCESS row + wallet providerRef guard, and the status
-    // is re-queried server-to-server before any credit. 200 fast,
-    // 401 bad signature.
+    // Webhook — POST /api/webhooks/instantpay (raw body) (v296)
+    // InstantPay provides NO webhook secret: register the URL
+    // only. With no secret saved the delivery is accepted as a
+    // trigger ONLY — the body is never trusted; the status is
+    // re-queried server-to-server with the ip_ key and exact
+    // reference/amount checked before any credit, once. A forged
+    // succeeded body whose re-query does not confirm succeeded
+    // with exact figures credits nothing. If a legacy secret IS
+    // saved, x-signature = hex HMAC-SHA256 of the raw body is
+    // verified as before: unsigned/bad = 401. Poll/reconcile
+    // stay primary; this only accelerates. Duplicates deduped
+    // by the SUCCESS row + wallet providerRef guard.
     // ═══════════════════════════════════════════════════════════════════
     @PostMapping("/api/webhooks/instantpay")
     public ResponseEntity<String> webhook(HttpServletRequest request,
@@ -498,8 +500,6 @@ public class InstantPayDepositController {
         log.info("[7UP-IP][webhook] received ref={} event={} signaturePresent={} elapsedMs={}",
                 maskRef(reference), event,
                 signature != null && !signature.isBlank(), msSince(webhookT0));
-        if (signature == null || signature.isBlank())
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad signature");
         if (reference == null && intentId == null) return ResponseEntity.ok("ignored");
         var pending = pendingRepo.findByReferenceOrIntentId(
                 reference == null ? "" : reference,
@@ -517,17 +517,38 @@ public class InstantPayDepositController {
             candidates.add(platform);
         }
         InstantPayCredentials verifiedWith = null;
+        boolean signed = false;
         for (var creds : candidates) {
-            if (InstantPayClient.signatureValid(rawBody, creds.webhookSecret(), signature)) {
+            if (creds.webhookSecret() != null && !creds.webhookSecret().isBlank()
+                    && InstantPayClient.signatureValid(rawBody, creds.webhookSecret(), signature)) {
                 verifiedWith = creds;
+                signed = true;
                 break;
             }
         }
         if (verifiedWith == null) {
-            log.warn("[7UP-IP][webhook] BAD SIGNATURE ref={} — rejected "
-                    + "(no saved signing secret matches; poll/reconcile still settle)",
+            boolean legacySecret = owner.usable()
+                    && owner.webhookSecret() != null
+                    && !owner.webhookSecret().isBlank();
+            if (legacySecret) {
+                log.warn("[7UP-IP][webhook] BAD SIGNATURE ref={} — rejected "
+                        + "(legacy signing secret saved; unsigned/bad signature; "
+                        + "poll/reconcile still settle)",
+                        maskRef(reference));
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad signature");
+            }
+            if (!owner.usable()) {
+                log.warn("[7UP-IP][webhook] no ip_ key saved ref={} — "
+                        + "cannot re-query, no credit", maskRef(reference));
+                return ResponseEntity.ok("ignored");
+            }
+            // No secret saved (InstantPay provides none): accept as
+            // a trigger only. Credit comes solely from the re-query
+            // below with the ip_ key — never from this body.
+            verifiedWith = owner;
+            log.info("[7UP-IP][webhook] no-secret delivery ref={} — "
+                    + "body not trusted, re-querying status with ip_ key",
                     maskRef(reference));
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("bad signature");
         }
         if (!"payment_intent.succeeded".equals(event))
             return ResponseEntity.ok("ignored");
@@ -548,14 +569,16 @@ public class InstantPayDepositController {
                     pending.getAmount().movePointRight(2));
             return ResponseEntity.ok("ignored");
         }
-        if (pending.getIntentId() == null && intentId != null) {
+        // Only a signed (legacy-secret) delivery may supply the
+        // intent id; a no-secret body is never trusted for it.
+        if (signed && pending.getIntentId() == null && intentId != null) {
             pending.setIntentId(intentId.length() > 128
                     ? intentId.substring(0, 128) : intentId);
         }
         pending.setWebhookEvent(event);
         pending.setUpdatedAt(Instant.now());
         pendingRepo.save(pending);
-        // A FAILED row (e.g. expired) still re-queries on a signed
+        // A FAILED row (e.g. expired) still re-queries on a
         // succeeded event: a late real success credits exactly
         // once; anything else simply stays failed.
         try {
@@ -653,7 +676,6 @@ public class InstantPayDepositController {
         out.put("credentialSource", creds.source());
         out.put("mode", creds.mode());
         out.put("secretKeySet", creds.secretKey() != null);
-        out.put("webhookSecretSet", creds.webhookSecret() != null);
         out.put("webhookUrl", InstantPayClient.WEBHOOK_URL);
         if (!creds.usable()) {
             out.put("verdict", "InstantPay is not set up yet — save the ip_ key below.");

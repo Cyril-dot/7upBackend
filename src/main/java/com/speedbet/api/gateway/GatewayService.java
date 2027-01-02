@@ -2322,15 +2322,16 @@ public class GatewayService {
         return zentPayCredentialsForBranch(null);
     }
 
-    // ─── InstantPay credentials (v295) ────────────────────────────────────
-    // Ghana MoMo direct push. One secret key (ip_test_.../ip_live_...)
-    // is required; the webhook signing secret verifies
-    // x-signature (HMAC-SHA256) and should be saved for
-    // webhook settlement (poll/reconcile settle without it). Branch
-    // bundle (SA-set) else platform bundle (owner-set) — the bundle
-    // stays coherent: a branch secret never mixes with the platform
-    // webhook secret. No env fallback: keys are panel-set. Encrypted
-    // at rest; status masked only, never rendered back.
+    // ─── InstantPay credentials (v295, v296 no webhook secret) ───────────
+    // Ghana MoMo direct push. One key (ip_test_.../ip_live_...) is
+    // all InstantPay provides — there is NO webhook secret, so
+    // none is asked for or required; the webhook URL is
+    // registered only and deliveries are re-queried with the ip_
+    // key before credit. A legacy saved secret (pre-v296) is
+    // still honoured: deliveries must then carry a valid
+    // x-signature HMAC. Branch key (SA-set) else platform key
+    // (owner-set), never mixed. No env fallback: panel-set.
+    // Encrypted at rest; status masked only, never rendered back.
 
     public static final String INSTANTPAY_WEBHOOK_URL =
             "https://sevenupbackend-v59c.onrender.com/api/webhooks/instantpay";
@@ -2363,8 +2364,8 @@ public class GatewayService {
         return v;
     }
 
-    /** Optional webhook signing secret; blank = leave as-is. The
-     *  docs give no prefix for it, so any saved value is accepted. */
+    /** Legacy-only webhook secret (v296: InstantPay provides
+     *  none and the panels no longer ask); blank = leave as-is. */
     private static String optInstantPayWebhookSecret(String raw) {
         if (raw == null || raw.isBlank()) return null;
         var v = raw.trim();
@@ -2379,12 +2380,9 @@ public class GatewayService {
     public Map<String, Object> instantPayKeyStatus(UUID saId) {
         var s = saId == null ? null : settingRepo.findBySuperAdminId(saId).orElse(null);
         boolean sec = s != null && present(s.getGhInstantpaySecretKey());
-        boolean wh = s != null && present(s.getGhInstantpayWebhookSecret());
         var out = new LinkedHashMap<String, Object>();
         out.put("secretKeySet", sec);
         out.put("secretKeyLast4", sec ? s.getGhInstantpaySecretKeyLast4() : null);
-        out.put("webhookSecretSet", wh);
-        out.put("webhookSecretLast4", wh ? s.getGhInstantpayWebhookSecretLast4() : null);
         out.put("source", sec ? "branch"
                 : (platformInstantPayCredentials().usable() ? "platform" : "none"));
         out.put("usable", sec);
@@ -2397,12 +2395,9 @@ public class GatewayService {
     public Map<String, Object> platformInstantPayKeyStatus() {
         var row = platformKeyRepo.findById("INSTANTPAY").orElse(null);
         boolean sec = row != null && present(row.getEncryptedSecretKey());
-        boolean wh = row != null && present(row.getEncryptedWebhookSecret());
         var out = new LinkedHashMap<String, Object>();
         out.put("secretKeySet", sec);
         out.put("secretKeyLast4", sec ? row.getSecretKeyLast4() : null);
-        out.put("webhookSecretSet", wh);
-        out.put("webhookSecretLast4", wh ? row.getWebhookSecretLast4() : null);
         out.put("source", sec ? "platform" : "none");
         out.put("usable", sec);
         out.put("mode", platformInstantPayCredentials().mode());
@@ -2411,9 +2406,9 @@ public class GatewayService {
     }
 
     /**
-     * SA write of their branch InstantPay bundle. Blank fields keep the
-     * saved value (so the webhook secret can be added on its own);
-     * clear=true wipes the whole branch bundle back to platform.
+     * SA write of their branch InstantPay key (v296: ip_ key
+     * only, no webhook secret). Blank keeps the saved key;
+     * clear=true wipes the branch key back to platform.
      */
     @Transactional
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
@@ -2450,14 +2445,12 @@ public class GatewayService {
         var saved = settingRepo.save(setting);
         var after = instantPayKeyStatus(sa.getId());
         auditService.log(sa.getId(), "SET_INSTANTPAY_KEYS", "branch_gateway_settings", saved.getId(),
-                Map.of("secretKeySet", before.get("secretKeySet"),
-                        "webhookSecretSet", before.get("webhookSecretSet")),
-                Map.of("secretKeySet", after.get("secretKeySet"),
-                        "webhookSecretSet", after.get("webhookSecretSet")), null);
+                Map.of("secretKeySet", before.get("secretKeySet")),
+                Map.of("secretKeySet", after.get("secretKeySet")), null);
         return after;
     }
 
-    /** Owner write of the platform InstantPay bundle. Same blank/clear rules. */
+    /** Owner write of the platform InstantPay key. Same blank/clear rules. */
     @Transactional
     @CacheEvict(value = "gatewayKeys", allEntries = true, beforeInvocation = true)
     public Map<String, Object> setPlatformInstantPayKey(User owner, String secretKey,
@@ -2489,10 +2482,8 @@ public class GatewayService {
         }
         var after = platformInstantPayKeyStatus();
         auditService.log(owner.getId(), "SET_PLATFORM_INSTANTPAY_KEYS", "platform_gateway_keys", null,
-                Map.of("secretKeySet", before.get("secretKeySet"),
-                        "webhookSecretSet", before.get("webhookSecretSet")),
-                Map.of("secretKeySet", after.get("secretKeySet"),
-                        "webhookSecretSet", after.get("webhookSecretSet")), null);
+                Map.of("secretKeySet", before.get("secretKeySet")),
+                Map.of("secretKeySet", after.get("secretKeySet")), null);
         return after;
     }
 

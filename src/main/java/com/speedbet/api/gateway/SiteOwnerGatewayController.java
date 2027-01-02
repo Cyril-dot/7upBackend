@@ -252,7 +252,7 @@ public class SiteOwnerGatewayController {
     }
 
     /**
-     * Site-owner write of the PLATFORM InstantPay bundle (v295): ip_
+     * Site-owner write of the PLATFORM InstantPay key (v296, no webhook secret): ip_
      * key (required) + webhook signing secret. Blank fields keep
      * the saved value; clear=true removes the row.
      */
