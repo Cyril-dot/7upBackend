@@ -272,6 +272,7 @@ public class VeloraController {
             @RequestBody Map<String, Object> req) {
 
         gatewayService.requireDepositsEnabled(user);
+        gatewayService.requireGhGatewayNotManual(user); // v297
         log.info("[Velora][init] START — userId='{}'", user.getId());
 
         var amount = extractValidAmount(user, req);

@@ -90,6 +90,7 @@ public class ZentPayDepositController {
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
         gatewayService.requireDepositsEnabled(user);
+        gatewayService.requireGhGatewayNotManual(user); // v297
         var amount = extractValidAmount(user, req);
         var network = req.get("network") == null ? ""
                 : req.get("network").toString().trim().toUpperCase();

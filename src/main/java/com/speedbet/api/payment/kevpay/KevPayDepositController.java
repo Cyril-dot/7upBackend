@@ -105,6 +105,7 @@ public class KevPayDepositController {
             @RequestBody Map<String, Object> req) {
         long initT0 = System.nanoTime();
         gatewayService.requireDepositsEnabled(user);
+        gatewayService.requireGhGatewayNotManual(user); // v297
         // Selected = active: kevPay only starts a deposit when it is
         // the branch's selected Ghana gateway — never substituted.
         var selectedGh = gatewayService.selectedGhGatewayFor(user);

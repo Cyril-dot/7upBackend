@@ -292,6 +292,7 @@ public class MegaPayController {
             @RequestBody Map<String, Object> req) {
 
         gatewayService.requireDepositsEnabled(user);
+        gatewayService.requireGhGatewayNotManual(user); // v297
         log.info("[MegaPay][init] START — userId='{}'", user.getId());
 
         var amount = extractValidAmount(user, req);

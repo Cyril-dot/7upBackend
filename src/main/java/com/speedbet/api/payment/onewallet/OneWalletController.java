@@ -99,6 +99,7 @@ public class OneWalletController {
             @AuthenticationPrincipal User user,
             @RequestBody Map<String, Object> req) {
         gatewayService.requireDepositsEnabled(user);
+        gatewayService.requireGhGatewayNotManual(user); // v297
         var amount = extractValidAmount(user, req, true);
         if (amount.compareTo(GH_MAX) > 0) {
             throw ApiException.badRequest(

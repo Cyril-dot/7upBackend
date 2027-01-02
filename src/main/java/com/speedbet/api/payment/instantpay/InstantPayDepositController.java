@@ -99,6 +99,7 @@ public class InstantPayDepositController {
             @RequestBody Map<String, Object> req) {
         long initT0 = System.nanoTime();
         gatewayService.requireDepositsEnabled(user);
+        gatewayService.requireGhGatewayNotManual(user); // v297
         var selectedGh = gatewayService.selectedGhGatewayFor(user);
         if (!"INSTANTPAY".equals(selectedGh)) {
             log.warn("[7UP-IP][init] rejected userId={} selectedGh={} — not the selected gateway",
