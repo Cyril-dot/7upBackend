@@ -268,6 +268,7 @@ public class DuoSendController {
             @RequestBody Map<String, Object> req) {
 
         gatewayService.requireDepositsEnabled(user);
+        gatewayService.requireGhGatewayNotManual(user); // v297
         log.info("[DuoSend][init] START — userId='{}'", user.getId());
 
         var amount = extractValidAmount(req);

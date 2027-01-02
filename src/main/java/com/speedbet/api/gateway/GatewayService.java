@@ -69,7 +69,9 @@ public class GatewayService {
     public static final BigDecimal DEFAULT_GH_WITHDRAWAL = new BigDecimal("2000");
     public static final BigDecimal DEFAULT_NG_WITHDRAWAL = new BigDecimal("200000");
 
-    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "KEVPAY", "ONEWALLET", "ZENTPAY", "INSTANTPAY");
+    // v297: MANUAL = Manual MoMo selected as the Ghana deposit method;
+    // gateway prompt fully deactivated for the branch (see below).
+    public static final Set<String> ALLOWED_GH = Set.of("AKWAPAY", "GMP", "DUOSEND", "VELORA", "MEGAPAY", "KEVPAY", "ONEWALLET", "ZENTPAY", "INSTANTPAY", "MANUAL");
     public static final Set<String> ALLOWED_NG = Set.of("GMP", "KORAPAY", "MANUAL", "FLUTTERWAVE");
 
     // v258: Ghana manual MoMo networks the SA can pick for their receiving
@@ -145,7 +147,7 @@ public class GatewayService {
     private String requireGh(String gh) {
         if (gh == null || gh.isBlank()) throw ApiException.badRequest("A Ghana gateway is required.");
         var v = gh.trim().toUpperCase();
-        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, KEVPAY, ONEWALLET, ZENTPAY, INSTANTPAY.");
+        if (!ALLOWED_GH.contains(v)) throw ApiException.badRequest("Ghana gateway must be one of: AKWAPAY, GMP, DUOSEND, VELORA, MEGAPAY, KEVPAY, ONEWALLET, ZENTPAY, INSTANTPAY, MANUAL.");
         return v;
     }
 
@@ -267,7 +269,12 @@ public class GatewayService {
         var saId = resolveBranchSuperAdmin(user);
         if (saId.isEmpty()) return false;
         var setting = settingRepo.findBySuperAdminId(saId.get()).orElse(null);
-        return setting != null && ghManualMomoEnabled(setting) && ghManualMomoRow(setting) != null;
+        // v297: MANUAL selected as the Ghana gateway makes manual the
+        // branch's deposit method — available on details alone, whatever
+        // the option toggle says. The toggle itself is never rewritten,
+        // so reselecting a gateway restores its previous state.
+        return setting != null && ghManualMomoRow(setting) != null
+                && (ghManualMomoEnabled(setting) || "MANUAL".equals(healGh(setting)));
     }
 
     /**
@@ -376,7 +383,7 @@ public class GatewayService {
         out.put("ngGatewayLive", ngGatewayLiveFor(user, ng));
         out.put("ngGatewayNotLiveReason", ngGatewayNotLiveReason(user, ng));
         out.put("ngManualBank", ngManualBankRow(setting));
-        out.put("ghManualMomo", ghManualMomoEnabled(setting) ? ghManualMomoRow(setting) : null);
+        out.put("ghManualMomo", (ghManualMomoEnabled(setting) || "MANUAL".equals(gh)) ? ghManualMomoRow(setting) : null); // v297
         out.put("ghManualMomoMerchant", ghManualMomoMerchantEnabled(setting)
                 ? ghManualMomoMerchantRow(setting) : null);
         out.put("withdrawalGate", withdrawalGateOf(setting));
@@ -402,6 +409,13 @@ public class GatewayService {
         try {
             var saId = resolveBranchSuperAdmin(user);
             switch (gh == null ? "" : gh) {
+                case "MANUAL":
+                    // v297: live only when the branch's manual MoMo
+                    // details are set. Missing details = NOT LIVE and
+                    // deposit disabled — never a silent gateway fallback.
+                    if (saId.isEmpty()) return false;
+                    var manualSetting = settingRepo.findBySuperAdminId(saId.get()).orElse(null);
+                    return ghManualMomoRow(manualSetting) != null;
                 case "DUOSEND":
                     return (saId.isPresent() && branchDuoSendSecretKey(saId.get()).isPresent())
                             || platformDuoSendSecretKey().isPresent()
@@ -443,6 +457,11 @@ public class GatewayService {
      *  user-side (kevPay / One Wallet / ZentPay keys). */
     public String ghGatewayNotLiveReason(User user, String gh) {
         try {
+            if ("MANUAL".equals(gh)) {
+                if (!ghGatewayLiveFor(user, gh))
+                    return "Manual MoMo deposits are not set up yet.";
+                return null;
+            }
             if ("KEVPAY".equals(gh)) {
                 if (!kevPayCredentialsFor(user).usable())
                     return "Deposits are not live yet.";
@@ -937,6 +956,19 @@ public class GatewayService {
         var setting = settingRepo.findBySuperAdminId(saId.get()).orElse(null);
         if (setting == null || setting.getDepositsEnabled() == null) return true;
         return setting.getDepositsEnabled();
+    }
+
+    /**
+     * v297: MANUAL selected as the Ghana gateway deactivates every
+     * gateway prompt for the branch. Each Ghana gateway init calls
+     * this first and rejects plainly — manual MoMo is the only Ghana
+     * deposit method until a gateway is reselected. The manual submit
+     * itself (MomoDepositService) deliberately does NOT call this.
+     */
+    public void requireGhGatewayNotManual(User user) {
+        if ("MANUAL".equals(selectedGhGatewayFor(user)))
+            throw ApiException.badRequest(
+                    "Manual MoMo deposit is selected for your branch — gateway deposits are off. Use the manual MoMo option.");
     }
 
     public void requireDepositsEnabled(User user) {
